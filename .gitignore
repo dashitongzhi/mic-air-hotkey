@@ -1,0 +1,6 @@
+# 编译产物（默认安装到 ~/Applications，可由 build.sh 重新生成）
+MicAirHotkey.app/
+*.zip
+
+# macOS
+.DS_Store
