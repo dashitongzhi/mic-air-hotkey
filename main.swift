@@ -1,6 +1,7 @@
 import Foundation
 import AppKit
 import Carbon
+import CoreAudio
 import IOKit.hid
 import IOKit.hidsystem
 import CoreGraphics
@@ -352,9 +353,19 @@ private final class HotkeyController {
     var isHIDSeized: Bool = false {
         didSet { onStateChanged?() }
     }
+    var isMicAudioActive: Bool = false {
+        didSet {
+            if oldValue != isMicAudioActive {
+                onStateChanged?()
+            }
+        }
+    }
     var connectedDeviceName: String = "Insta360 Mic Air RX"
     private(set) var isDictating: Bool = false {
         didSet { onStateChanged?() }
+    }
+    var isMicrophoneInUse: Bool {
+        isDictating || isMicAudioActive
     }
     var hasPendingAutoSend: Bool {
         fallbackWorkItem != nil || verifyWorkItem != nil || pollTimer != nil
@@ -749,6 +760,160 @@ private func setupHIDManager() {
     }
 }
 
+private func allAudioDevices() -> [AudioDeviceID] {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDevices,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var dataSize: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &dataSize) == noErr,
+          dataSize > 0 else {
+        return []
+    }
+    let count = Int(dataSize) / MemoryLayout<AudioDeviceID>.size
+    var devices = [AudioDeviceID](repeating: 0, count: count)
+    var size = dataSize
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &devices) == noErr else {
+        return []
+    }
+    return devices
+}
+
+private func deviceHasInputChannels(_ deviceID: AudioDeviceID) -> Bool {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreamConfiguration,
+        mScope: kAudioDevicePropertyScopeInput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+          size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+        return false
+    }
+    let buffer = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(size),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { buffer.deallocate() }
+    guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, buffer) == noErr else {
+        return false
+    }
+    let listPtr = buffer.assumingMemoryBound(to: AudioBufferList.self)
+    let buffers = UnsafeMutableAudioBufferListPointer(listPtr)
+    return buffers.contains { $0.mNumberChannels > 0 }
+}
+
+private func audioDeviceName(_ deviceID: AudioDeviceID) -> String {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioObjectPropertyName,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var name: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &name) == noErr,
+       let cfStr = name?.takeRetainedValue() {
+        return cfStr as String
+    }
+    return ""
+}
+
+private func isAudioDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var isRunning: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    let status = AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &isRunning)
+    return status == noErr && isRunning != 0
+}
+
+private final class CoreAudioMicMonitor {
+    private var watchedDevices: [AudioDeviceID] = []
+    private var deviceRunningBlock: AudioObjectPropertyListenerBlock?
+    private var systemChangeBlock: AudioObjectPropertyListenerBlock?
+
+    func start() {
+        let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.rebindDeviceListeners()
+        }
+        systemChangeBlock = block
+
+        var devicesAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDevices,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &devicesAddr,
+            DispatchQueue.main,
+            block
+        )
+
+        var defaultInputAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyDefaultInputDevice,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &defaultInputAddr,
+            DispatchQueue.main,
+            block
+        )
+
+        rebindDeviceListeners()
+    }
+
+    private func rebindDeviceListeners() {
+        if let oldBlock = deviceRunningBlock {
+            var runningAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            for deviceID in watchedDevices {
+                AudioObjectRemovePropertyListenerBlock(deviceID, &runningAddr, DispatchQueue.main, oldBlock)
+            }
+        }
+        watchedDevices.removeAll()
+
+        let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
+        let micAirInputs = allInputs.filter {
+            let name = audioDeviceName($0).lowercased()
+            return name.contains("mic air") || name.contains("insta360")
+        }
+        let targets = micAirInputs.isEmpty ? allInputs : micAirInputs
+
+        let runningBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            self?.updateMicActiveState()
+        }
+        deviceRunningBlock = runningBlock
+
+        var runningAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        for deviceID in targets {
+            AudioObjectAddPropertyListenerBlock(deviceID, &runningAddr, DispatchQueue.main, runningBlock)
+            watchedDevices.append(deviceID)
+        }
+
+        updateMicActiveState()
+    }
+
+    private func updateMicActiveState() {
+        controller.isMicAudioActive = watchedDevices.contains { isAudioDeviceRunningSomewhere($0) }
+    }
+}
+
+private let micMonitor = CoreAudioMicMonitor()
+
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
@@ -791,6 +956,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         log("STARTING MicAirHotkey v4 (mode: \(controller.mode.rawValue), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
         startAccessibilityMonitorIfNeeded()
         setupHIDManager()
+        micMonitor.start()
         updateStatusButton()
     }
 
@@ -799,33 +965,35 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         let symbolName: String
         let fallbackText: String
-        let titleText: String
         let tooltip: String
         let activeName = controller.effectiveTrigger.displayName
 
         if !controller.isDeviceConnected {
             symbolName = "mic.slash"
             fallbackText = "Mic✕"
-            titleText = ""
             tooltip = "MicAirHotkey - 未连接 \(controller.connectedDeviceName)（当前匹配：\(activeName)）"
-        } else if controller.isDictating {
+        } else if controller.isMicrophoneInUse {
             symbolName = "mic.fill"
             fallbackText = "Mic●"
-            titleText = " ●"
-            tooltip = "MicAirHotkey - 录音中（\(activeName)，再按一次结束）"
+            if controller.isDictating {
+                tooltip = "MicAirHotkey - 录音中（\(activeName)，再按一次结束）"
+            } else {
+                tooltip = "MicAirHotkey - 麦克风使用中（\(activeName)）"
+            }
         } else {
             symbolName = "mic"
             fallbackText = "Mic"
-            titleText = ""
             let modeDesc = controller.mode == .toggleAndSend ? "说停即发模式" : "仅开关语音模式"
             tooltip = "MicAirHotkey - 空闲（\(modeDesc) | \(activeName)）"
         }
 
-        if let image = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MicAirHotkey") {
+        let symbolConfig = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
+        if let baseImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MicAirHotkey"),
+           let image = baseImage.withSymbolConfiguration(symbolConfig) {
             image.isTemplate = true
             button.image = image
-            button.imagePosition = titleText.isEmpty ? .imageOnly : .imageLeading
-            button.title = titleText
+            button.imagePosition = .imageOnly
+            button.title = ""
         } else {
             button.image = nil
             button.title = fallbackText
@@ -847,7 +1015,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         deviceItem.isEnabled = false
         menu.addItem(deviceItem)
 
-        let stateText = controller.isDictating ? "状态：录音中..." : "状态：空闲"
+        let stateText: String
+        if controller.isDictating {
+            stateText = "状态：录音中..."
+        } else if controller.isMicAudioActive {
+            stateText = "状态：麦克风使用中..."
+        } else {
+            stateText = "状态：空闲"
+        }
         let stateItem = NSMenuItem(title: stateText, action: nil, keyEquivalent: "")
         stateItem.isEnabled = false
         menu.addItem(stateItem)
