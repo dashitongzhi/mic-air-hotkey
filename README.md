@@ -4,9 +4,11 @@
 
 - **多输入法自动识别与匹配（默认自动跟随）**：
   - **豆包输入法**（`com.bytedance.inputmethod.doubaoime`）→ 自动发送 **`Fn`**
+  - **系统英文 `ABC`**（`com.apple.keylayout.ABC`）→ 自动归给豆包输入法，发送 **`Fn`**
   - **微信输入法**（`com.tencent.inputmethod.wetype`）→ 自动发送 **`Control`**
   - **Chatterfly**（`com.tencent.inputmethod.chatterfly`）→ 自动发送 **左 `Option`**（菜单栏支持手动固定为左/右 `Option`）
-  - **切到英文 `ABC` 时智能沿用**：临时切换到系统英文 `ABC` 或其它非语音输入源时，自动沿用最近一次匹配的语音输入法快捷键；
+  - **Apple 自带拼音**（`com.apple.inputmethod.SCIM` / `TCIM`）→ 自动发送 **`F5`（Apple 听写）**
+  - **其它非语音输入源智能沿用**：临时切换到其它未单独映射的输入源时，自动沿用最近一次匹配的语音输入法快捷键；
   - **切换输入法自动复位**：若在录音进行中手动切换到了另一款语音输入法，自动复位未完成的录音状态，避免切过去后的第 1 次按压误触旧输入法的停止逻辑；
   - **单次录音首尾锁定**：第 1 次按下开始录音时锁定该次对应的触发键，第 2 次结束时确保发送同一个键，防止切到英文时关不掉录音；
   - 顶部菜单栏也支持随时查看当前识别结果，或手动固定为某一个输入法（选项自动持久化）。
@@ -92,6 +94,7 @@ open ~/Applications/MicAirHotkey.app --args --settle-ms 280 --max-wait-ms 4500 -
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-control
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-option
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-right-option
+~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-dictation
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-return
 ```
 
@@ -100,4 +103,4 @@ open ~/Applications/MicAirHotkey.app --args --settle-ms 280 --max-wait-ms 4500 -
 首次运行时（或首次从无签名切换为 `Apple Development` 签名时）需要在 **系统设置 → 隐私与安全性** 中勾选允许 `MicAirHotkey`。由于 `build.sh` 已默认使用本机 `Apple Development` 证书对 `MicAirHotkey.app` 进行整体签名，完成一次授权后，后续修改代码重新运行 `./build.sh` **不会再重置「辅助功能」和「输入监控」权限**：
 
 1. **输入监控（Input Monitoring）**：用于 `IOHIDManagerOpen(..., kIOHIDOptionsTypeSeizeDevice)` 独占拦截 Mic Air 侧边键，防止同时触发系统音量增大。
-2. **辅助功能（Accessibility）**：用于监测聚焦输入框文本上屏变化，并通过 `CGEvent.post(tap: .cghidEventTap)` 向系统注入 `Fn` / `Control` / `Option` 与 `Return` 按键。
+2. **辅助功能（Accessibility）**：用于监测聚焦输入框文本上屏变化，并通过 `CGEvent.post(tap: .cghidEventTap)` 向系统注入 `Fn` / `Control` / `Option` / `F5`（听写）与 `Return` 按键。

@@ -80,6 +80,7 @@ private enum VoiceTrigger: String {
     case wetypeControl = "wetype-control"
     case chatterflyOption = "chatterfly-option"
     case chatterflyRightOption = "chatterfly-right-option"
+    case appleDictation = "apple-dictation"
 
     var displayName: String {
         switch self {
@@ -87,6 +88,7 @@ private enum VoiceTrigger: String {
         case .wetypeControl: return "微信输入法 (Control)"
         case .chatterflyOption: return "Chatterfly (左 Option)"
         case .chatterflyRightOption: return "Chatterfly (右 Option)"
+        case .appleDictation: return "Apple 听写 (F5)"
         }
     }
 
@@ -96,6 +98,16 @@ private enum VoiceTrigger: String {
         case .wetypeControl: return 59
         case .chatterflyOption: return 58
         case .chatterflyRightOption: return 61
+        case .appleDictation: return 176
+        }
+    }
+
+    var isModifierKey: Bool {
+        switch self {
+        case .appleDictation:
+            return false
+        case .doubaoFn, .wetypeControl, .chatterflyOption, .chatterflyRightOption:
+            return true
         }
     }
 
@@ -109,6 +121,8 @@ private enum VoiceTrigger: String {
             return [.maskAlternate, CGEventFlags(rawValue: UInt64(NX_DEVICELALTKEYMASK))]
         case .chatterflyRightOption:
             return [.maskAlternate, CGEventFlags(rawValue: UInt64(NX_DEVICERALTKEYMASK))]
+        case .appleDictation:
+            return []
         }
     }
 }
@@ -119,6 +133,7 @@ private enum TriggerSelection: String {
     case wetypeControl = "wetype-control"
     case chatterflyOption = "chatterfly-option"
     case chatterflyRightOption = "chatterfly-right-option"
+    case appleDictation = "apple-dictation"
 
     var fixedTrigger: VoiceTrigger? {
         switch self {
@@ -127,6 +142,7 @@ private enum TriggerSelection: String {
         case .wetypeControl: return .wetypeControl
         case .chatterflyOption: return .chatterflyOption
         case .chatterflyRightOption: return .chatterflyRightOption
+        case .appleDictation: return .appleDictation
         }
     }
 }
@@ -147,11 +163,17 @@ private func detectCurrentInputMethodTrigger() -> (trigger: VoiceTrigger?, sourc
     if combined.contains("com.bytedance.inputmethod.doubaoime") || combined.contains("doubaoime") {
         return (.doubaoFn, sourceID)
     }
+    if combined.contains("com.apple.keylayout.abc") {
+        return (.doubaoFn, sourceID)
+    }
     if combined.contains("com.tencent.inputmethod.wetype") || combined.contains("wetype") {
         return (.wetypeControl, sourceID)
     }
     if combined.contains("com.tencent.inputmethod.chatterfly") || combined.contains("chatterfly") {
         return (.chatterflyOption, sourceID)
+    }
+    if combined.contains("com.apple.inputmethod.scim") || combined.contains("com.apple.inputmethod.tcim") {
+        return (.appleDictation, sourceID)
     }
     return (nil, sourceID)
 }
@@ -236,20 +258,36 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false)
             log("ERROR: Failed to create CGEventSource for \(trigger.rawValue)")
             return
         }
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
-            down.type = .flagsChanged
-            down.flags = trigger.downFlags
-            down.post(tap: .cghidEventTap)
+        if trigger.isModifierKey {
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
+                down.type = .flagsChanged
+                down.flags = trigger.downFlags
+                down.post(tap: .cghidEventTap)
+            } else {
+                log("ERROR: Failed to create keyDown CGEvent for \(trigger.rawValue)")
+            }
+            usleep(65_000)
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) {
+                up.type = .flagsChanged
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            } else {
+                log("ERROR: Failed to create keyUp CGEvent for \(trigger.rawValue)")
+            }
         } else {
-            log("ERROR: Failed to create keyDown CGEvent for \(trigger.rawValue)")
-        }
-        usleep(65_000)
-        if let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) {
-            up.type = .flagsChanged
-            up.flags = []
-            up.post(tap: .cghidEventTap)
-        } else {
-            log("ERROR: Failed to create keyUp CGEvent for \(trigger.rawValue)")
+            if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
+                down.flags = []
+                down.post(tap: .cghidEventTap)
+            } else {
+                log("ERROR: Failed to create keyDown CGEvent for \(trigger.rawValue)")
+            }
+            usleep(30_000)
+            if let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) {
+                up.flags = []
+                up.post(tap: .cghidEventTap)
+            } else {
+                log("ERROR: Failed to create keyUp CGEvent for \(trigger.rawValue)")
+            }
         }
     }
     if synchronous {
@@ -1082,6 +1120,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         chatterflyRightItem.state = controller.triggerSelection == .chatterflyRightOption ? .on : .off
         menu.addItem(chatterflyRightItem)
 
+        let appleDictationItem = NSMenuItem(title: "固定：Apple 听写 (F5)", action: #selector(selectAppleDictationTrigger), keyEquivalent: "")
+        appleDictationItem.target = self
+        appleDictationItem.state = controller.triggerSelection == .appleDictation ? .on : .off
+        menu.addItem(appleDictationItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let resetItem = NSMenuItem(title: "重置录音状态", action: #selector(resetStateAction), keyEquivalent: "")
@@ -1131,6 +1174,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func selectChatterflyRightTrigger() {
         controller.triggerSelection = .chatterflyRightOption
+    }
+
+    @objc private func selectAppleDictationTrigger() {
+        controller.triggerSelection = .appleDictation
     }
 
     @objc private func resetStateAction() {
@@ -1201,6 +1248,8 @@ private func parseArgs() -> (settleMs: Int, maxWaitMs: Int, timeoutSec: Int, tes
             testTrigger = .chatterflyOption
         case "--test-right-option":
             testTrigger = .chatterflyRightOption
+        case "--test-dictation":
+            testTrigger = .appleDictation
         case "--test-return":
             testReturn = true
         default:
