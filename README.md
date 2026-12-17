@@ -2,6 +2,9 @@
 
 针对 **Insta360 Mic Air RX**（`VID: 0x10d6 / 4310`, `PID: 0x4803 / 18435`）的 macOS 原生轻量菜单栏工具（v4）。通过 `IOHIDManager` 独占拦截侧边按键发出的 `Consumer Page (0x0C) / Volume Increment (0xE9)` 信号，实现**多输入法自动识别**与零延迟**「智能上屏检测 + 说停即发」**工作流：
 
+- **独立模式**：在菜单栏分别打开「麦克风侧键」和「鼠标侧键」，选择「说停即发」或「仅开关语音」。首次升级两者沿用原设置，之后分别保存。两个键可以交替使用，是否自动回车由结束录音的键决定。
+- **鼠标侧键**默认绑定 4 号键。可在菜单栏「鼠标按键绑定」选择 3 号键、4 号键或关闭，设置自动保存。开启后会拦截所有鼠标对应编号的原操作。鼠标触发无需接收器，录音设备由输入法或系统选择。
+
 - **多输入法自动识别与匹配（默认自动跟随）**：
   - **豆包输入法**（`com.bytedance.inputmethod.doubaoime`）→ 自动发送 **`Fn`**
   - **系统英文 `ABC`**（`com.apple.keylayout.ABC`）→ 自动归给豆包输入法，发送 **`Fn`**
@@ -46,7 +49,7 @@
 ## 编译与运行
 
 ```sh
-cd /Users/kral/.gemini/antigravity/scratch/mic-air-hotkey
+cd ~/Project/mic-air-hotkey
 chmod +x build.sh
 ./build.sh
 # 可选：指定其他签名证书或 ad-hoc 签名

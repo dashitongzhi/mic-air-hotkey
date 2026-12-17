@@ -11,7 +11,6 @@ private let targetVendorID = 0x10d6   // 4310 (Actions / Insta360 Mic Air RX)
 private let targetProductID = 0x4803  // 18435
 private let usagePageConsumer: UInt32 = 0x0C
 private let usageVolumeIncrement: UInt32 = 0xE9
-private let modeDefaultsKey = "MicAirHotkeyMode"
 private let triggerSelectionDefaultsKey = "MicAirHotkeyTriggerSelection"
 private let lastMatchedTriggerDefaultsKey = "MicAirHotkeyLastMatchedTrigger"
 private let launchAgentLabel = "com.kral.mic-air-hotkey"
@@ -70,9 +69,28 @@ private func log(_ message: String) {
     }
 }
 
-private enum HotkeyMode: String {
+private enum HotkeyMode: String, CaseIterable {
     case toggleAndSend = "auto-send"
     case toggleOnly = "toggle-only"
+
+    var title: String { self == .toggleAndSend ? "说停即发" : "仅开关语音" }
+}
+
+private enum PressSource: String, CaseIterable {
+    case mic = "MicAirHotkeyMode"
+    case mouse = "MicAirHotkeyMouseMode"
+
+    var title: String { self == .mic ? "麦克风侧键" : "鼠标侧键" }
+
+    func mode(in defaults: UserDefaults = .standard) -> HotkeyMode {
+        defaults.string(forKey: rawValue).flatMap(HotkeyMode.init(rawValue:)) ?? .toggleAndSend
+    }
+
+    static func migrateModes(in defaults: UserDefaults = .standard) {
+        if defaults.object(forKey: mouse.rawValue) == nil {
+            defaults.set(mic.mode(in: defaults).rawValue, forKey: mouse.rawValue)
+        }
+    }
 }
 
 private enum VoiceTrigger: String {
@@ -330,20 +348,6 @@ private final class HotkeyController {
     var sessionTimeoutSec: Int = 180
     private let debounceMs: Double = 150
 
-    var mode: HotkeyMode = {
-        if let raw = UserDefaults.standard.string(forKey: modeDefaultsKey),
-           let saved = HotkeyMode(rawValue: raw) {
-            return saved
-        }
-        return .toggleAndSend
-    }() {
-        didSet {
-            UserDefaults.standard.set(mode.rawValue, forKey: modeDefaultsKey)
-            log("MODE CHANGED: \(mode.rawValue)")
-            onStateChanged?()
-        }
-    }
-
     var triggerSelection: TriggerSelection = {
         if let raw = UserDefaults.standard.string(forKey: triggerSelectionDefaultsKey),
            let saved = TriggerSelection(rawValue: raw) {
@@ -494,7 +498,8 @@ private final class HotkeyController {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400), execute: item)
     }
 
-    func handleVolumeIncrementPress() {
+    func handleVoicePress(from source: PressSource) {
+        let mode = source.mode()
         let now = Date()
         if now.timeIntervalSince(lastPressTimestamp) * 1000.0 < debounceMs {
             return
@@ -627,6 +632,50 @@ private final class HotkeyController {
 }
 
 private let controller = HotkeyController()
+
+private let mouseButtonKey = "MicAirHotkeyMouseButton"
+private var mouseButton = UserDefaults.standard.object(forKey: mouseButtonKey) as? Int ?? 4
+private var mouseTap: CFMachPort?
+private var capturedButton: Int?
+
+private func configureMouseTap() {
+    if let tap = mouseTap {
+        CFMachPortInvalidate(tap)
+        mouseTap = nil
+        capturedButton = nil
+    }
+    guard [3, 4].contains(mouseButton), AXIsProcessTrusted() else { return }
+    let mask = [CGEventType.otherMouseDown, .otherMouseUp, .otherMouseDragged]
+        .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
+    guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
+        options: .defaultTap, eventsOfInterest: mask, callback: { _, type, event, _ in
+            if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                capturedButton = nil
+                if let tap = mouseTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                return Unmanaged.passUnretained(event)
+            }
+            let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
+            guard number == mouseButton else { return Unmanaged.passUnretained(event) }
+            if type == .otherMouseDown && capturedButton == nil {
+                capturedButton = number
+                DispatchQueue.main.async {
+                    log("MOUSE: button \(number) pressed")
+                    controller.handleVoicePress(from: .mouse)
+                }
+            }
+            guard capturedButton == number else { return Unmanaged.passUnretained(event) }
+            if type == .otherMouseUp { capturedButton = nil }
+            return nil
+        }, userInfo: nil) else {
+        log("MOUSE: failed to install event tap")
+        return
+    }
+    mouseTap = tap
+    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+    CGEvent.tapEnable(tap: tap, enable: true)
+    log("MOUSE: listening for button \(mouseButton)")
+}
+
 private var hidManager: IOHIDManager?
 private var permissionTimer: DispatchSourceTimer?
 private var hidRetryTimer: DispatchSourceTimer?
@@ -661,7 +710,7 @@ private let onInputValue: IOHIDValueCallback = { _, _, _, value in
     let intValue = IOHIDValueGetIntegerValue(value)
 
     if usagePage == usagePageConsumer && usage == usageVolumeIncrement && intValue == 1 {
-        controller.handleVolumeIncrementPress()
+        controller.handleVoicePress(from: .mic)
     }
 }
 
@@ -735,6 +784,7 @@ private func startAccessibilityMonitorIfNeeded() {
     timer.setEventHandler {
         if AXIsProcessTrusted() {
             log("PERMISSION GRANTED: Accessibility (AXIsProcessTrusted) = true")
+            configureMouseTap()
             permissionTimer?.cancel()
             permissionTimer = nil
             controller.onStateChanged?()
@@ -967,6 +1017,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             self?.updateStatusButton()
         }
 
+        PressSource.migrateModes()
         syncLaunchAtLoginPathIfNeeded()
         controller.refreshDetectedInputMethod(logAlways: true)
 
@@ -991,8 +1042,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             }
         }
 
-        log("STARTING MicAirHotkey v4 (mode: \(controller.mode.rawValue), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
+        log("STARTING MicAirHotkey v4 (mic: \(PressSource.mic.mode().rawValue), mouse: \(PressSource.mouse.mode().rawValue), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
         startAccessibilityMonitorIfNeeded()
+        configureMouseTap()
         setupHIDManager()
         micMonitor.start()
         updateStatusButton()
@@ -1021,7 +1073,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         } else {
             symbolName = "mic"
             fallbackText = "Mic"
-            let modeDesc = controller.mode == .toggleAndSend ? "说停即发模式" : "仅开关语音模式"
+            let modeDesc = PressSource.allCases.map { "\($0.title) \($0.mode().title)" }.joined(separator: "，")
             tooltip = "MicAirHotkey - 空闲（\(modeDesc) | \(activeName)）"
         }
 
@@ -1079,15 +1131,20 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         menu.addItem(NSMenuItem.separator())
 
-        let autoSendItem = NSMenuItem(title: "说停即发模式（自动回车）", action: #selector(selectAutoSendMode), keyEquivalent: "")
-        autoSendItem.target = self
-        autoSendItem.state = controller.mode == .toggleAndSend ? .on : .off
-        menu.addItem(autoSendItem)
-
-        let toggleOnlyItem = NSMenuItem(title: "仅开关语音模式（不自动回车）", action: #selector(selectToggleOnlyMode), keyEquivalent: "")
-        toggleOnlyItem.target = self
-        toggleOnlyItem.state = controller.mode == .toggleOnly ? .on : .off
-        menu.addItem(toggleOnlyItem)
+        for source in PressSource.allCases {
+            let current = source.mode()
+            let parent = menu.addItem(withTitle: "\(source.title)：\(current.title)", action: nil, keyEquivalent: "")
+            let modes = NSMenu()
+            for mode in HotkeyMode.allCases {
+                let detail = mode == .toggleAndSend ? "自动回车" : "不自动回车"
+                let item = modes.addItem(withTitle: "\(mode.title)模式（\(detail)）",
+                                         action: #selector(selectMode(_:)), keyEquivalent: "")
+                item.target = self
+                item.representedObject = (source, mode)
+                item.state = current == mode ? .on : .off
+            }
+            parent.submenu = modes
+        }
 
         menu.addItem(NSMenuItem.separator())
 
@@ -1127,6 +1184,21 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
         menu.addItem(NSMenuItem.separator())
 
+        let mouseItem = NSMenuItem(title: "鼠标按键绑定", action: nil, keyEquivalent: "")
+        let choices = NSMenu()
+        for number in [0, 3, 4] {
+            let title = number == 0 ? "关闭" : "\(number) 号键"
+            let item = choices.addItem(withTitle: title, action: #selector(selectMouseButton(_:)), keyEquivalent: "")
+            item.target = self
+            item.tag = number
+            item.state = mouseButton == number ? .on : .off
+        }
+        if mouseButton != 0 && mouseTap == nil {
+            mouseItem.title += "（未监听，重选可重试）"
+        }
+        mouseItem.submenu = choices
+        menu.addItem(mouseItem)
+
         let resetItem = NSMenuItem(title: "重置录音状态", action: #selector(resetStateAction), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
@@ -1147,12 +1219,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(quitItem)
     }
 
-    @objc private func selectAutoSendMode() {
-        controller.mode = .toggleAndSend
-    }
-
-    @objc private func selectToggleOnlyMode() {
-        controller.mode = .toggleOnly
+    @objc private func selectMode(_ sender: NSMenuItem) {
+        guard let (source, mode) = sender.representedObject as? (PressSource, HotkeyMode) else { return }
+        UserDefaults.standard.set(mode.rawValue, forKey: source.rawValue)
+        log("MODE CHANGED: \(source.title) \(mode.rawValue)")
+        updateStatusButton()
     }
 
     @objc private func selectAutoTrigger() {
@@ -1178,6 +1249,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func selectAppleDictationTrigger() {
         controller.triggerSelection = .appleDictation
+    }
+
+    @objc private func selectMouseButton(_ sender: NSMenuItem) {
+        mouseButton = sender.tag
+        UserDefaults.standard.set(mouseButton, forKey: mouseButtonKey)
+        configureMouseTap()
     }
 
     @objc private func resetStateAction() {
