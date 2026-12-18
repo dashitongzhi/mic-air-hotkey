@@ -217,6 +217,16 @@ private struct TextSnapshot: Equatable {
         return false
     }
 
+    var isEmptyTextInput: Bool {
+        if let text = text {
+            return text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        if let charCount = charCount {
+            return charCount <= 1
+        }
+        return false
+    }
+
     var textLength: Int? {
         text?.count ?? charCount
     }
@@ -275,11 +285,25 @@ private func isLikelyNewlineInsertion(before: TextSnapshot, after: TextSnapshot)
     return afterText.count == beforeText.count + 1 && newlineCount(afterText) == newlineCount(beforeText) + 1
 }
 
-private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false) {
+private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false, wakeIMEFocus: Bool = false) {
     let work = {
         guard let source = CGEventSource(stateID: .privateState) else {
             log("ERROR: Failed to create CGEventSource for \(trigger.rawValue)")
             return
+        }
+        if wakeIMEFocus {
+            // Send a harmless Right Arrow on empty text inputs so Chromium/Electron
+            // re-activates IMKTextInput before Doubao receives Fn.
+            if let wakeDown = CGEvent(keyboardEventSource: source, virtualKey: 124, keyDown: true) {
+                wakeDown.flags = []
+                wakeDown.post(tap: .cghidEventTap)
+            }
+            usleep(10_000)
+            if let wakeUp = CGEvent(keyboardEventSource: source, virtualKey: 124, keyDown: false) {
+                wakeUp.flags = []
+                wakeUp.post(tap: .cghidEventTap)
+            }
+            usleep(30_000)
         }
         if trigger.isModifierKey {
             if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
@@ -429,6 +453,8 @@ private final class HotkeyController {
     private var startSnapshot: TextSnapshot?
     private var sendGeneration: Int = 0
     private var sawMicAudioActiveDuringDictation: Bool = false
+    private var startedWhileMicWasActive: Bool = false
+    private var startedFromExternalPressMode: HotkeyMode?
     private var micInactiveResetWorkItem: DispatchWorkItem?
     private var timeoutWorkItem: DispatchWorkItem?
     private var fallbackWorkItem: DispatchWorkItem?
@@ -451,6 +477,8 @@ private final class HotkeyController {
                 micInactiveResetWorkItem?.cancel()
                 micInactiveResetWorkItem = nil
                 sawMicAudioActiveDuringDictation = false
+                startedWhileMicWasActive = false
+                startedFromExternalPressMode = nil
                 activeTrigger = nil
                 isDictating = false
                 cancelPendingAutoSend()
@@ -472,6 +500,35 @@ private final class HotkeyController {
             return
         }
         guard isDictating, sawMicAudioActiveDuringDictation else { return }
+        let elapsedSinceStart = Date().timeIntervalSince(speechStartTime)
+        if startedWhileMicWasActive,
+           elapsedSinceStart <= 1.5,
+           startedFromExternalPressMode == .toggleAndSend {
+            let pressBaseline = startSnapshot
+            let stopTime = Date()
+            let stopFrontAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            let stopSnapshot = readFocusedTextSnapshot()
+            timeoutWorkItem?.cancel()
+            timeoutWorkItem = nil
+            micInactiveResetWorkItem?.cancel()
+            micInactiveResetWorkItem = nil
+            sawMicAudioActiveDuringDictation = false
+            startedWhileMicWasActive = false
+            startedFromExternalPressMode = nil
+            activeTrigger = nil
+            isDictating = false
+            cancelPendingAutoSend()
+            log("EVENT: Mic stopped \(Int(elapsedSinceStart * 1000))ms after press while mic was already active -> treating as stop of external dictation (ax=\(stopSnapshot?.lengthDesc ?? "unavailable"))")
+            startAutoSendWatcher(
+                stopTime: stopTime,
+                speechSec: max(1.0, elapsedSinceStart),
+                stopFrontAppPID: stopFrontAppPID,
+                stopSnapshot: stopSnapshot,
+                baselineSnapshot: pressBaseline,
+                treatExistingTextAsReady: true
+            )
+            return
+        }
         micInactiveResetWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
@@ -503,10 +560,31 @@ private final class HotkeyController {
         micInactiveResetWorkItem?.cancel()
         micInactiveResetWorkItem = nil
         sawMicAudioActiveDuringDictation = false
+        startedWhileMicWasActive = false
+        startedFromExternalPressMode = nil
         activeTrigger = nil
         isDictating = false
         cancelPendingAutoSend()
         log("STATE: Dictation state reset to idle (\(reason))")
+    }
+
+    private func scheduleSessionTimeout() {
+        timeoutWorkItem?.cancel()
+        let timeoutSec = sessionTimeoutSec
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isDictating else { return }
+            self.micInactiveResetWorkItem?.cancel()
+            self.micInactiveResetWorkItem = nil
+            self.sawMicAudioActiveDuringDictation = false
+            self.startedWhileMicWasActive = false
+            self.startedFromExternalPressMode = nil
+            self.activeTrigger = nil
+            self.isDictating = false
+            self.timeoutWorkItem = nil
+            log("STATE: Dictation session timed out (\(timeoutSec)s) -> reset to idle")
+        }
+        timeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeoutSec), execute: item)
     }
 
     private func sendReturnWithVerify(snapshotAtSend: TextSnapshot?) {
@@ -587,30 +665,24 @@ private final class HotkeyController {
             micInactiveResetWorkItem?.cancel()
             micInactiveResetWorkItem = nil
             sawMicAudioActiveDuringDictation = isMicAudioActive
+            startedWhileMicWasActive = isMicAudioActive
+            startedFromExternalPressMode = mode
             startSnapshot = readFocusedTextSnapshot()
-            log("EVENT: Start dictation (source=\(sourceName), mode=\(mode.rawValue), trigger=\(trigger.rawValue)) -> sending tap (ax: \(startSnapshot?.lengthDesc ?? "unavailable"))")
-            sendModifierTap(trigger)
-
-            timeoutWorkItem?.cancel()
-            let timeoutSec = sessionTimeoutSec
-            let item = DispatchWorkItem { [weak self] in
-                guard let self = self, self.isDictating else { return }
-                self.micInactiveResetWorkItem?.cancel()
-                self.micInactiveResetWorkItem = nil
-                self.sawMicAudioActiveDuringDictation = false
-                self.activeTrigger = nil
-                self.isDictating = false
-                self.timeoutWorkItem = nil
-                log("STATE: Dictation session timed out (\(timeoutSec)s) -> reset to idle")
+            let shouldWakeIME = startSnapshot?.isEmptyTextInput == true
+            if shouldWakeIME, let element = startSnapshot?.element {
+                AXUIElementSetAttributeValue(element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
             }
-            timeoutWorkItem = item
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(timeoutSec), execute: item)
+            log("EVENT: Start dictation (source=\(sourceName), mode=\(mode.rawValue), trigger=\(trigger.rawValue)\(shouldWakeIME ? ", wake-ime=true" : "")) -> sending tap (ax: \(startSnapshot?.lengthDesc ?? "unavailable"))")
+            sendModifierTap(trigger, wakeIMEFocus: shouldWakeIME)
+            scheduleSessionTimeout()
         } else {
             timeoutWorkItem?.cancel()
             timeoutWorkItem = nil
             micInactiveResetWorkItem?.cancel()
             micInactiveResetWorkItem = nil
             sawMicAudioActiveDuringDictation = false
+            startedWhileMicWasActive = false
+            startedFromExternalPressMode = nil
             let trigger = activeTrigger ?? effectiveTrigger
             activeTrigger = nil
             isDictating = false
@@ -629,89 +701,115 @@ private final class HotkeyController {
             let stopSnapshot = readFocusedTextSnapshot()
             log("EVENT: Stop dictation (source=\(sourceName), trigger=\(trigger.rawValue)) -> sending tap (speech=\(String(format: "%.1f", speechSec))s, ax=\(stopSnapshot?.lengthDesc ?? "unavailable"))")
             sendModifierTap(trigger)
+            startAutoSendWatcher(
+                stopTime: stopTime,
+                speechSec: speechSec,
+                stopFrontAppPID: stopFrontAppPID,
+                stopSnapshot: stopSnapshot,
+                baselineSnapshot: startSnapshot,
+                treatExistingTextAsReady: false
+            )
+        }
+    }
 
-            guard let initialStopSnap = stopSnapshot else {
-                let dynamicFallbackMs: Int
-                if speechSec < 3.0 {
-                    dynamicFallbackMs = 1000
-                } else if speechSec < 8.0 {
-                    dynamicFallbackMs = 1800
-                } else {
-                    dynamicFallbackMs = 2400
+    private func startAutoSendWatcher(
+        stopTime: Date,
+        speechSec: Double,
+        stopFrontAppPID: pid_t,
+        stopSnapshot: TextSnapshot?,
+        baselineSnapshot: TextSnapshot?,
+        treatExistingTextAsReady: Bool
+    ) {
+        guard let initialStopSnap = stopSnapshot else {
+            let dynamicFallbackMs: Int
+            if speechSec < 3.0 {
+                dynamicFallbackMs = 1000
+            } else if speechSec < 8.0 {
+                dynamicFallbackMs = 1800
+            } else {
+                dynamicFallbackMs = 2400
+            }
+            let item = DispatchWorkItem { [weak self] in
+                self?.fallbackWorkItem = nil
+                if stopFrontAppPID != 0,
+                   NSWorkspace.shared.frontmostApplication?.processIdentifier != stopFrontAppPID {
+                    log("EVENT: Frontmost app changed during fallback -> cancel auto-send")
+                    return
                 }
-                let item = DispatchWorkItem { [weak self] in
-                    self?.fallbackWorkItem = nil
-                    if stopFrontAppPID != 0,
-                       NSWorkspace.shared.frontmostApplication?.processIdentifier != stopFrontAppPID {
-                        log("EVENT: Frontmost app changed during fallback -> cancel auto-send")
-                        return
-                    }
-                    log("EVENT: Auto-send (fallback, ax unavailable, delay=\(dynamicFallbackMs)ms) -> sending Return")
-                    sendReturnKey()
-                }
-                fallbackWorkItem = item
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(dynamicFallbackMs), execute: item)
+                log("EVENT: Auto-send (fallback, ax unavailable, delay=\(dynamicFallbackMs)ms) -> sending Return")
+                sendReturnKey()
+            }
+            fallbackWorkItem = item
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(dynamicFallbackMs), execute: item)
+            return
+        }
+
+        let alreadyUpdatedBeforeStop = initialStopSnap.isNonEmpty && (treatExistingTextAsReady || initialStopSnap != baselineSnapshot)
+        let axFallbackMs = alreadyUpdatedBeforeStop
+            ? min(maxWaitMs, 900)
+            : min(maxWaitMs, max(1800, Int(speechSec * 350.0) + 1200))
+        let settleThresholdMs = settleMs
+        let startSnapAtStart = baselineSnapshot
+        var lastObservedSnapshot = initialStopSnap
+        var lastChangeTime = stopTime
+        var sawPostStopChange = false
+
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            let tickNow = Date()
+            let elapsedSinceStopMs = Int(tickNow.timeIntervalSince(stopTime) * 1000.0)
+
+            if initialStopSnap.appPID != 0,
+               NSWorkspace.shared.frontmostApplication?.processIdentifier != initialStopSnap.appPID {
+                self.cancelPendingAutoSend()
+                log("EVENT: Frontmost app changed while waiting -> cancel auto-send")
                 return
             }
 
-            let alreadyUpdatedBeforeStop = initialStopSnap.isNonEmpty && initialStopSnap != startSnapshot
-            let axFallbackMs = alreadyUpdatedBeforeStop
-                ? min(maxWaitMs, 900)
-                : min(maxWaitMs, max(1800, Int(speechSec * 350.0) + 1200))
-            let settleThresholdMs = settleMs
-            let startSnapAtStart = startSnapshot
-            var lastObservedSnapshot = initialStopSnap
-            var lastChangeTime = stopTime
-            var sawPostStopChange = false
-
-            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
-            timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
-            timer.setEventHandler { [weak self] in
-                guard let self = self else { return }
-                let tickNow = Date()
-                let elapsedSinceStopMs = Int(tickNow.timeIntervalSince(stopTime) * 1000.0)
-
-                if initialStopSnap.appPID != 0,
-                   NSWorkspace.shared.frontmostApplication?.processIdentifier != initialStopSnap.appPID {
+            if let current = readFocusedTextSnapshot() {
+                if !current.isSameFocus(as: initialStopSnap) {
                     self.cancelPendingAutoSend()
-                    log("EVENT: Frontmost app changed while waiting -> cancel auto-send")
+                    log("EVENT: Focused element changed while waiting -> cancel auto-send")
                     return
                 }
-
-                if let current = readFocusedTextSnapshot() {
-                    if !current.isSameFocus(as: initialStopSnap) {
-                        self.cancelPendingAutoSend()
-                        log("EVENT: Focused element changed while waiting -> cancel auto-send")
-                        return
-                    }
-                    if current != lastObservedSnapshot {
-                        lastObservedSnapshot = current
-                        lastChangeTime = tickNow
-                        sawPostStopChange = true
-                        log("AX: Text updated (\(current.lengthDesc))")
-                    }
-                }
-
-                let settledMs = Int(tickNow.timeIntervalSince(lastChangeTime) * 1000.0)
-                if sawPostStopChange && settledMs >= settleThresholdMs {
-                    let snapshotAtSend = lastObservedSnapshot
-                    self.cancelPendingAutoSend()
-                    log("EVENT: Text settled (\(settleThresholdMs)ms after update) -> sending Return")
-                    self.sendReturnWithVerify(snapshotAtSend: snapshotAtSend)
-                } else if elapsedSinceStopMs >= axFallbackMs {
-                    self.cancelPendingAutoSend()
-                    if !sawPostStopChange && !lastObservedSnapshot.isNonEmpty && startSnapAtStart?.isNonEmpty != true {
-                        log("EVENT: Input remained empty -> skip auto-send")
-                        return
-                    }
-                    let snapshotAtSend = lastObservedSnapshot
-                    log("EVENT: Auto-send (ax fallback after \(axFallbackMs)ms) -> sending Return")
-                    self.sendReturnWithVerify(snapshotAtSend: snapshotAtSend)
+                if current != lastObservedSnapshot {
+                    lastObservedSnapshot = current
+                    lastChangeTime = tickNow
+                    sawPostStopChange = true
+                    log("AX: Text updated (\(current.lengthDesc))")
                 }
             }
-            pollTimer = timer
-            timer.resume()
+
+            let settledMs = Int(tickNow.timeIntervalSince(lastChangeTime) * 1000.0)
+            let baselineLen = startSnapAtStart?.textLength ?? initialStopSnap.textLength ?? 0
+            let currentLen = lastObservedSnapshot.textLength ?? 0
+            let addedChars = max(0, currentLen - baselineLen)
+            let effectiveSettleMs: Int
+            if speechSec >= 5.0 && addedChars <= 8 && elapsedSinceStopMs < 2500 {
+                effectiveSettleMs = max(settleThresholdMs, 800)
+            } else {
+                effectiveSettleMs = settleThresholdMs
+            }
+            if sawPostStopChange && settledMs >= effectiveSettleMs {
+                let snapshotAtSend = lastObservedSnapshot
+                self.cancelPendingAutoSend()
+                log("EVENT: Text settled (\(effectiveSettleMs)ms after update) -> sending Return")
+                self.sendReturnWithVerify(snapshotAtSend: snapshotAtSend)
+            } else if elapsedSinceStopMs >= axFallbackMs {
+                self.cancelPendingAutoSend()
+                if !sawPostStopChange && !lastObservedSnapshot.isNonEmpty && startSnapAtStart?.isNonEmpty != true {
+                    log("EVENT: Input remained empty -> skip auto-send")
+                    return
+                }
+                let snapshotAtSend = lastObservedSnapshot
+                log("EVENT: Auto-send (ax fallback after \(axFallbackMs)ms) -> sending Return")
+                self.sendReturnWithVerify(snapshotAtSend: snapshotAtSend)
+            }
         }
+        pollTimer = timer
+        timer.resume()
     }
 }
 
