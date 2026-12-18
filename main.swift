@@ -13,6 +13,7 @@ private let usagePageConsumer: UInt32 = 0x0C
 private let usageVolumeIncrement: UInt32 = 0xE9
 private let triggerSelectionDefaultsKey = "MicAirHotkeyTriggerSelection"
 private let lastMatchedTriggerDefaultsKey = "MicAirHotkeyLastMatchedTrigger"
+private let autoDefaultInputDefaultsKey = "MicAirHotkeyAutoDefaultInput"
 private let launchAgentLabel = "com.kral.mic-air-hotkey"
 
 private let logFilePath: String = {
@@ -414,8 +415,11 @@ private final class HotkeyController {
     var isMicrophoneInUse: Bool {
         isDictating || isMicAudioActive
     }
+    var isAwaitingAutoSend: Bool {
+        fallbackWorkItem != nil || pollTimer != nil
+    }
     var hasPendingAutoSend: Bool {
-        fallbackWorkItem != nil || verifyWorkItem != nil || pollTimer != nil
+        isAwaitingAutoSend || verifyWorkItem != nil
     }
     var onStateChanged: (() -> Void)?
 
@@ -536,6 +540,17 @@ private final class HotkeyController {
                 }
                 log("EVENT: Text updated during Return (\(current.lengthDesc)) -> retrying Return once")
                 sendReturnKey()
+            } else if current.isNonEmpty && current == beforeSend {
+                let hasSubstantiveText: Bool
+                if let text = current.text {
+                    hasSubstantiveText = !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                } else {
+                    hasSubstantiveText = (current.charCount ?? 0) > 1
+                }
+                if hasSubstantiveText {
+                    log("EVENT: Text unchanged after Return (\(current.lengthDesc)) -> retrying Return once")
+                    sendReturnKey()
+                }
             }
         }
         verifyWorkItem = item
@@ -554,7 +569,17 @@ private final class HotkeyController {
         lastPressTimestamp = now
 
         if !isDictating {
+            if isAwaitingAutoSend && mode == .toggleAndSend {
+                cancelPendingAutoSend()
+                let snap = readFocusedTextSnapshot()
+                log("EVENT: Press while awaiting auto-send (source=\(sourceName)) -> sending Return immediately (ax=\(snap?.lengthDesc ?? "unavailable"))")
+                sendReturnWithVerify(snapshotAtSend: snap)
+                return
+            }
             cancelPendingAutoSend(reason: "new press from \(sourceName)")
+            if source == .mic {
+                micMonitor.ensureMicAirDefaultInputIfEnabled()
+            }
             let trigger = effectiveTrigger
             activeTrigger = trigger
             isDictating = true
@@ -629,7 +654,10 @@ private final class HotkeyController {
                 return
             }
 
-            let axFallbackMs = min(maxWaitMs, max(1800, Int(speechSec * 350.0) + 1200))
+            let alreadyUpdatedBeforeStop = initialStopSnap.isNonEmpty && initialStopSnap != startSnapshot
+            let axFallbackMs = alreadyUpdatedBeforeStop
+                ? min(maxWaitMs, 900)
+                : min(maxWaitMs, max(1800, Int(speechSec * 350.0) + 1200))
             let settleThresholdMs = settleMs
             let startSnapAtStart = startSnapshot
             var lastObservedSnapshot = initialStopSnap
@@ -964,6 +992,67 @@ private func audioDeviceName(_ deviceID: AudioDeviceID) -> String {
     return ""
 }
 
+private func audioDeviceUID(_ deviceID: AudioDeviceID) -> String? {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyDeviceUID,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var uid: Unmanaged<CFString>?
+    var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+    if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid) == noErr,
+       let cfStr = uid?.takeRetainedValue() {
+        let str = cfStr as String
+        return str.isEmpty ? nil : str
+    }
+    return nil
+}
+
+private func audioDeviceTransportType(_ deviceID: AudioDeviceID) -> UInt32 {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyTransportType,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var transport: UInt32 = 0
+    var size = UInt32(MemoryLayout<UInt32>.size)
+    if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &transport) == noErr {
+        return transport
+    }
+    return 0
+}
+
+private func isMicAirAudioDevice(_ deviceID: AudioDeviceID) -> Bool {
+    let name = audioDeviceName(deviceID).lowercased()
+    return name.contains("mic air") || name.contains("insta360")
+}
+
+private func defaultInputAudioDevice() -> AudioDeviceID? {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var deviceID: AudioDeviceID = AudioDeviceID(kAudioObjectUnknown)
+    var size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &deviceID) == noErr,
+          deviceID != AudioDeviceID(kAudioObjectUnknown) else {
+        return nil
+    }
+    return deviceID
+}
+
+private func setDefaultInputAudioDevice(_ deviceID: AudioDeviceID) -> OSStatus {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioHardwarePropertyDefaultInputDevice,
+        mScope: kAudioObjectPropertyScopeGlobal,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var target = deviceID
+    let size = UInt32(MemoryLayout<AudioDeviceID>.size)
+    return AudioObjectSetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, size, &target)
+}
+
 private func isAudioDeviceRunningSomewhere(_ deviceID: AudioDeviceID) -> Bool {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioDevicePropertyDeviceIsRunningSomewhere,
@@ -980,6 +1069,25 @@ private final class CoreAudioMicMonitor {
     private var watchedDevices: [AudioDeviceID] = []
     private var deviceRunningBlock: AudioObjectPropertyListenerBlock?
     private var systemChangeBlock: AudioObjectPropertyListenerBlock?
+    private var previousNonMicAirInputUID: String?
+    private var wasMicAirAudioPresent: Bool = false
+    private var pendingDefaultSyncWorkItem: DispatchWorkItem?
+
+    var autoDefaultInputEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: autoDefaultInputDefaultsKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: autoDefaultInputDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: autoDefaultInputDefaultsKey)
+            log("AUDIO: Auto default input \(newValue ? "enabled" : "disabled")")
+            if newValue {
+                syncDefaultInputNow()
+            }
+        }
+    }
 
     func start() {
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -1028,10 +1136,7 @@ private final class CoreAudioMicMonitor {
         watchedDevices.removeAll()
 
         let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
-        let micAirInputs = allInputs.filter {
-            let name = audioDeviceName($0).lowercased()
-            return name.contains("mic air") || name.contains("insta360")
-        }
+        let micAirInputs = allInputs.filter { isMicAirAudioDevice($0) }
         let targets = micAirInputs.isEmpty ? allInputs : micAirInputs
 
         let runningBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -1050,6 +1155,80 @@ private final class CoreAudioMicMonitor {
         }
 
         updateMicActiveState()
+        scheduleSyncDefaultInput()
+    }
+
+    func ensureMicAirDefaultInputIfEnabled() {
+        guard autoDefaultInputEnabled else { return }
+        syncDefaultInputNow()
+    }
+
+    private func scheduleSyncDefaultInput() {
+        pendingDefaultSyncWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            self?.pendingDefaultSyncWorkItem = nil
+            self?.syncDefaultInputNow()
+        }
+        pendingDefaultSyncWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: item)
+    }
+
+    private func syncDefaultInputNow() {
+        let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
+        let micAirInput = allInputs.first { isMicAirAudioDevice($0) }
+        let currentDefault = defaultInputAudioDevice()
+
+        guard autoDefaultInputEnabled else {
+            wasMicAirAudioPresent = micAirInput != nil
+            if let cur = currentDefault, !isMicAirAudioDevice(cur), let uid = audioDeviceUID(cur) {
+                previousNonMicAirInputUID = uid
+            }
+            return
+        }
+
+        if let micAirID = micAirInput {
+            wasMicAirAudioPresent = true
+            if currentDefault != micAirID {
+                let prevName: String
+                if let cur = currentDefault, !isMicAirAudioDevice(cur) {
+                    prevName = audioDeviceName(cur)
+                    if let uid = audioDeviceUID(cur) {
+                        previousNonMicAirInputUID = uid
+                    }
+                } else {
+                    prevName = "none"
+                }
+                let status = setDefaultInputAudioDevice(micAirID)
+                if status == noErr {
+                    log("AUDIO: Switched default input -> \(audioDeviceName(micAirID)) (previous: \(prevName))")
+                } else {
+                    log("AUDIO ERROR: Failed to set default input to \(audioDeviceName(micAirID)) (status=\(status))")
+                }
+            }
+            return
+        }
+
+        if wasMicAirAudioPresent {
+            wasMicAirAudioPresent = false
+            let restoreTarget: AudioDeviceID? =
+                previousNonMicAirInputUID.flatMap { prevUID in
+                    allInputs.first { audioDeviceUID($0) == prevUID }
+                }
+                ?? allInputs.first { audioDeviceTransportType($0) == kAudioDeviceTransportTypeBuiltIn }
+                ?? allInputs.first { audioDeviceTransportType($0) != kAudioDeviceTransportTypeVirtual }
+                ?? allInputs.first
+
+            if let target = restoreTarget, currentDefault != target {
+                let status = setDefaultInputAudioDevice(target)
+                if status == noErr {
+                    log("AUDIO: Mic Air disconnected, restored default input -> \(audioDeviceName(target))")
+                } else {
+                    log("AUDIO ERROR: Failed to restore default input to \(audioDeviceName(target)) (status=\(status))")
+                }
+            }
+        } else if let cur = currentDefault, !isMicAirAudioDevice(cur), let uid = audioDeviceUID(cur) {
+            previousNonMicAirInputUID = uid
+        }
     }
 
     private func updateMicActiveState() {
@@ -1256,6 +1435,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         mouseItem.submenu = choices
         menu.addItem(mouseItem)
 
+        let autoInputItem = NSMenuItem(title: "连接时自动设为默认输入", action: #selector(toggleAutoDefaultInput), keyEquivalent: "")
+        autoInputItem.target = self
+        autoInputItem.state = micMonitor.autoDefaultInputEnabled ? .on : .off
+        menu.addItem(autoInputItem)
+
         let resetItem = NSMenuItem(title: "重置录音状态", action: #selector(resetStateAction), keyEquivalent: "")
         resetItem.target = self
         menu.addItem(resetItem)
@@ -1312,6 +1496,10 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         mouseButton = sender.tag
         UserDefaults.standard.set(mouseButton, forKey: mouseButtonKey)
         configureMouseTap()
+    }
+
+    @objc private func toggleAutoDefaultInput() {
+        micMonitor.autoDefaultInputEnabled = !micMonitor.autoDefaultInputEnabled
     }
 
     @objc private func resetStateAction() {
