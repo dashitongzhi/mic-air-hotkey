@@ -216,6 +216,10 @@ private struct TextSnapshot: Equatable {
         return false
     }
 
+    var textLength: Int? {
+        text?.count ?? charCount
+    }
+
     var lengthDesc: String {
         if let text = text {
             return "len=\(text.count)"
@@ -398,6 +402,7 @@ private final class HotkeyController {
     var isMicAudioActive: Bool = false {
         didSet {
             if oldValue != isMicAudioActive {
+                handleMicAudioActiveChanged(isMicAudioActive)
                 onStateChanged?()
             }
         }
@@ -419,6 +424,8 @@ private final class HotkeyController {
     private var speechStartTime: Date = .distantPast
     private var startSnapshot: TextSnapshot?
     private var sendGeneration: Int = 0
+    private var sawMicAudioActiveDuringDictation: Bool = false
+    private var micInactiveResetWorkItem: DispatchWorkItem?
     private var timeoutWorkItem: DispatchWorkItem?
     private var fallbackWorkItem: DispatchWorkItem?
     private var verifyWorkItem: DispatchWorkItem?
@@ -437,6 +444,9 @@ private final class HotkeyController {
             if triggerSelection == .auto, isDictating, let active = activeTrigger, trigger != active {
                 timeoutWorkItem?.cancel()
                 timeoutWorkItem = nil
+                micInactiveResetWorkItem?.cancel()
+                micInactiveResetWorkItem = nil
+                sawMicAudioActiveDuringDictation = false
                 activeTrigger = nil
                 isDictating = false
                 cancelPendingAutoSend()
@@ -448,7 +458,29 @@ private final class HotkeyController {
         onStateChanged?()
     }
 
-    private func cancelPendingAutoSend() {
+    private func handleMicAudioActiveChanged(_ active: Bool) {
+        if active {
+            micInactiveResetWorkItem?.cancel()
+            micInactiveResetWorkItem = nil
+            if isDictating {
+                sawMicAudioActiveDuringDictation = true
+            }
+            return
+        }
+        guard isDictating, sawMicAudioActiveDuringDictation else { return }
+        micInactiveResetWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.micInactiveResetWorkItem = nil
+            guard self.isDictating, !self.isMicAudioActive else { return }
+            self.resetDictationState(reason: "mic audio stopped externally")
+        }
+        micInactiveResetWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500), execute: item)
+    }
+
+    private func cancelPendingAutoSend(reason: String? = nil) {
+        let hadPending = hasPendingAutoSend
         sendGeneration += 1
         fallbackWorkItem?.cancel()
         fallbackWorkItem = nil
@@ -456,11 +488,17 @@ private final class HotkeyController {
         verifyWorkItem = nil
         pollTimer?.cancel()
         pollTimer = nil
+        if hadPending, let reason = reason {
+            log("EVENT: Pending auto-send cancelled (\(reason))")
+        }
     }
 
     func resetDictationState(reason: String = "manual") {
         timeoutWorkItem?.cancel()
         timeoutWorkItem = nil
+        micInactiveResetWorkItem?.cancel()
+        micInactiveResetWorkItem = nil
+        sawMicAudioActiveDuringDictation = false
         activeTrigger = nil
         isDictating = false
         cancelPendingAutoSend()
@@ -490,6 +528,12 @@ private final class HotkeyController {
                 return
             }
             if current.isNonEmpty && current != beforeSend {
+                if let beforeLen = beforeSend.textLength,
+                   let currentLen = current.textLength,
+                   currentLen < beforeLen {
+                    log("EVENT: Text shortened after Return (\(beforeSend.lengthDesc) -> \(current.lengthDesc)) -> skip retry")
+                    return
+                }
                 log("EVENT: Text updated during Return (\(current.lengthDesc)) -> retrying Return once")
                 sendReturnKey()
             }
@@ -500,26 +544,35 @@ private final class HotkeyController {
 
     func handleVoicePress(from source: PressSource) {
         let mode = source.mode()
+        let sourceName = source == .mic ? "mic" : "mouse"
         let now = Date()
-        if now.timeIntervalSince(lastPressTimestamp) * 1000.0 < debounceMs {
+        let elapsedMs = now.timeIntervalSince(lastPressTimestamp) * 1000.0
+        if elapsedMs < debounceMs {
+            log("EVENT: Press ignored by debounce (source=\(sourceName), elapsed=\(Int(elapsedMs))ms < \(Int(debounceMs))ms)")
             return
         }
         lastPressTimestamp = now
 
         if !isDictating {
-            cancelPendingAutoSend()
+            cancelPendingAutoSend(reason: "new press from \(sourceName)")
             let trigger = effectiveTrigger
             activeTrigger = trigger
             isDictating = true
             speechStartTime = now
+            micInactiveResetWorkItem?.cancel()
+            micInactiveResetWorkItem = nil
+            sawMicAudioActiveDuringDictation = isMicAudioActive
             startSnapshot = readFocusedTextSnapshot()
-            log("EVENT: Start dictation (mode=\(mode.rawValue), trigger=\(trigger.rawValue)) -> sending tap (ax: \(startSnapshot?.lengthDesc ?? "unavailable"))")
+            log("EVENT: Start dictation (source=\(sourceName), mode=\(mode.rawValue), trigger=\(trigger.rawValue)) -> sending tap (ax: \(startSnapshot?.lengthDesc ?? "unavailable"))")
             sendModifierTap(trigger)
 
             timeoutWorkItem?.cancel()
             let timeoutSec = sessionTimeoutSec
             let item = DispatchWorkItem { [weak self] in
                 guard let self = self, self.isDictating else { return }
+                self.micInactiveResetWorkItem?.cancel()
+                self.micInactiveResetWorkItem = nil
+                self.sawMicAudioActiveDuringDictation = false
                 self.activeTrigger = nil
                 self.isDictating = false
                 self.timeoutWorkItem = nil
@@ -530,6 +583,9 @@ private final class HotkeyController {
         } else {
             timeoutWorkItem?.cancel()
             timeoutWorkItem = nil
+            micInactiveResetWorkItem?.cancel()
+            micInactiveResetWorkItem = nil
+            sawMicAudioActiveDuringDictation = false
             let trigger = activeTrigger ?? effectiveTrigger
             activeTrigger = nil
             isDictating = false
@@ -539,14 +595,14 @@ private final class HotkeyController {
             let speechSec = max(0.0, stopTime.timeIntervalSince(speechStartTime))
 
             if mode == .toggleOnly {
-                log("EVENT: Stop dictation (toggle-only, trigger=\(trigger.rawValue), speech=\(String(format: "%.1f", speechSec))s) -> sending tap")
+                log("EVENT: Stop dictation (source=\(sourceName), toggle-only, trigger=\(trigger.rawValue), speech=\(String(format: "%.1f", speechSec))s) -> sending tap")
                 sendModifierTap(trigger)
                 return
             }
 
             let stopFrontAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             let stopSnapshot = readFocusedTextSnapshot()
-            log("EVENT: Stop dictation (trigger=\(trigger.rawValue)) -> sending tap (speech=\(String(format: "%.1f", speechSec))s, ax=\(stopSnapshot?.lengthDesc ?? "unavailable"))")
+            log("EVENT: Stop dictation (source=\(sourceName), trigger=\(trigger.rawValue)) -> sending tap (speech=\(String(format: "%.1f", speechSec))s, ax=\(stopSnapshot?.lengthDesc ?? "unavailable"))")
             sendModifierTap(trigger)
 
             guard let initialStopSnap = stopSnapshot else {
@@ -656,12 +712,13 @@ private func configureMouseTap() {
             }
             let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
             guard number == mouseButton else { return Unmanaged.passUnretained(event) }
-            if type == .otherMouseDown && capturedButton == nil {
+            if type == .otherMouseDown {
                 capturedButton = number
                 DispatchQueue.main.async {
                     log("MOUSE: button \(number) pressed")
                     controller.handleVoicePress(from: .mouse)
                 }
+                return nil
             }
             guard capturedButton == number else { return Unmanaged.passUnretained(event) }
             if type == .otherMouseUp { capturedButton = nil }
