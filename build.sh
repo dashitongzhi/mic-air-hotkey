@@ -41,15 +41,10 @@ EOF
 
 swiftc -O "${SCRIPT_DIR}/main.swift" -o "${BIN_PATH}"
 
-DEFAULT_IDENTITY="D995CAF7456CE9A2210AB48CAA847AAB86F041DC"
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 
 if [[ -z "${SIGN_ID}" ]]; then
-    if security find-identity -v -p codesigning 2>/dev/null | grep -q "${DEFAULT_IDENTITY}"; then
-        SIGN_ID="${DEFAULT_IDENTITY}"
-    else
-        SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1 || true)"
-    fi
+    SIGN_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*"\(Apple Development: [^"]*\)".*/\1/p' | head -n 1 || true)"
 fi
 
 if [[ -z "${SIGN_ID}" ]]; then
