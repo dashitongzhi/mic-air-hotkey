@@ -74,6 +74,12 @@ chmod +x build.sh
 # 指定自定义签名证书或 ad-hoc 签名
 CODESIGN_IDENTITY="-" ./build.sh
 
+# 在 Intel Mac 上显式构建 x86_64，默认使用当前机器架构
+SWIFT_ARCH=x86_64 ./build.sh
+
+# 调整最低 macOS 版本（默认 13.0）
+MACOSX_DEPLOYMENT_TARGET=13.0 ./build.sh
+
 # 安装到 /Applications
 APP_DIR="/Applications/MicAirHotkey.app" ./build.sh
 ```
@@ -112,7 +118,13 @@ open ~/Applications/MicAirHotkey.app --args --settle-ms 280 --max-wait-ms 4500 -
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-right-option
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-dictation
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-return
+
+# 不注入按键，只运行确定性的本地逻辑自测
+MIC_AIR_HOTKEY_LOG_PATH=/tmp/MicAirHotkey-self-test.log \
+  ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --self-test
 ```
+
+`--self-test` 会检查按键映射、鼠标按键配置归一化、空文本判断和换行检测，不要求真实硬件。`--test-*` 是实际事件注入冒烟测试，需要已授予辅助功能与事件注入权限。
 
 ### 开机自启与崩溃自动拉起
 
@@ -126,6 +138,13 @@ launchctl kickstart -k gui/$(id -u)/com.kral.mic-air-hotkey
 ```
 
 ---
+
+## 安全行为与排障说明
+
+- 自动回车只会在停止前后确认到同一个 AX 输入框、前台应用未改变且文本有明确更新时执行。AX 焦点不可用、选区被用户移动或文本更新无法确认时会取消自动回车，避免把 Return 发到后来获得焦点的无关窗口。
+- 豆包剪贴板兜底只观察停止录音之后的剪贴板变化。录音期间用户复制的内容不会被自动粘贴；如果焦点离开原输入框，也会取消兜底。
+- 连接时自动设为默认输入只在 Mic Air 新出现时执行。连接期间用户手动选择其他麦克风不会被持续抢回。应用退出时若仍由本工具切换到 Mic Air，会尝试恢复退出前的输入设备。
+- 菜单栏同时区分辅助功能、事件注入和输入监控状态。未获得事件注入权限时，应用会保留监听状态，但不会伪造按键。
 
 ## 项目结构
 

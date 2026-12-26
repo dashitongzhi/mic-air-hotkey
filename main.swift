@@ -17,9 +17,13 @@ private let autoDefaultInputDefaultsKey = "MicAirHotkeyAutoDefaultInput"
 private let launchAgentLabel = "com.kral.mic-air-hotkey"
 
 private let logFilePath: String = {
-    let dir = NSHomeDirectory() + "/Library/Logs"
+    let configured = ProcessInfo.processInfo.environment["MIC_AIR_HOTKEY_LOG_PATH"]
+    let path = configured?.isEmpty == false
+        ? configured!
+        : NSHomeDirectory() + "/Library/Logs/MicAirHotkey.log"
+    let dir = (path as NSString).deletingLastPathComponent
     try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
-    return dir + "/MicAirHotkey.log"
+    return path
 }()
 
 private let launchAgentPath: String = {
@@ -35,6 +39,17 @@ private let logDateFormatter: ISO8601DateFormatter = {
 }()
 private let maxLogBytes: UInt64 = 1_048_576
 private let keepLogBytes: Int = 262_144
+
+private func canPostSyntheticEvents() -> Bool {
+    if #available(macOS 10.15, *) {
+        return CGPreflightPostEventAccess()
+    }
+    return AXIsProcessTrusted()
+}
+
+private func normalizedMouseButton(_ value: Int) -> Int {
+    [0, 3, 4].contains(value) ? value : 4
+}
 
 private func trimLogFileIfNeeded() {
     guard let attrs = try? FileManager.default.attributesOfItem(atPath: logFilePath),
@@ -211,7 +226,10 @@ private func detectCurrentInputMethodTrigger() -> (trigger: VoiceTrigger?, sourc
         return (.doubaoFn, sourceID)
     }
     if combined.contains("com.apple.keylayout.abc") {
-        return (.doubaoFn, sourceID)
+        // ABC is a layout, not a voice IME. Keep the most recently matched
+        // voice trigger so switching to English does not silently change the
+        // user's configured dictation shortcut.
+        return (nil, sourceID)
     }
     if combined.contains("com.tencent.inputmethod.wetype") || combined.contains("wetype") {
         return (.wetypeControl, sourceID)
@@ -223,6 +241,14 @@ private func detectCurrentInputMethodTrigger() -> (trigger: VoiceTrigger?, sourc
         return (.appleDictation, sourceID)
     }
     return (nil, sourceID)
+}
+
+private func sameCFRange(_ lhs: CFRange?, _ rhs: CFRange?) -> Bool {
+    switch (lhs, rhs) {
+    case (nil, nil): return true
+    case let (left?, right?): return left.location == right.location && left.length == right.length
+    default: return false
+    }
 }
 
 private struct TextSnapshot: Equatable {
@@ -255,7 +281,10 @@ private struct TextSnapshot: Equatable {
             return text.trimmingCharacters(in: emptyChars).isEmpty
         }
         if let charCount = charCount {
-            return charCount <= 1
+            // AXNumberOfCharactersAttribute reports zero for an empty text
+            // input. A single character is real user content and must never
+            // be treated as empty merely because AXValue is unavailable.
+            return charCount <= 0
         }
         return false
     }
@@ -421,8 +450,16 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
     let work = {
         beginSyntheticKeyEvent()
         defer { endSyntheticKeyEvent() }
+        guard canPostSyntheticEvents() else {
+            log("ERROR: Synthetic event permission unavailable for \(trigger.rawValue)")
+            return
+        }
         guard let source = CGEventSource(stateID: .privateState) else {
             log("ERROR: Failed to create CGEventSource for \(trigger.rawValue)")
+            return
+        }
+        if trigger.isModifierKey, CGEventSource.flagsState(.combinedSessionState).contains(trigger.logicalModifierFlag) {
+            log("EVENT: Skipping synthetic \(trigger.rawValue) tap because the physical modifier is already held")
             return
         }
         switch wakeMode {
@@ -442,9 +479,11 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
             usleep(80_000)
         }
         if trigger.isModifierKey {
+            let currentFlags = CGEventSource.flagsState(.combinedSessionState)
+            let downFlags = currentFlags.union(trigger.downFlags)
             if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
                 down.type = .flagsChanged
-                down.flags = trigger.downFlags
+                down.flags = downFlags
                 down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
                 down.post(tap: .cghidEventTap)
             } else {
@@ -453,7 +492,7 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
             usleep(65_000)
             if let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) {
                 up.type = .flagsChanged
-                up.flags = []
+                up.flags = CGEventSource.flagsState(.combinedSessionState).subtracting(trigger.downFlags)
                 up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
                 up.post(tap: .cghidEventTap)
             } else {
@@ -484,10 +523,14 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
     }
 }
 
-private func sendPasteShortcut(synchronous: Bool = false) {
+private func sendPasteShortcut(synchronous: Bool = false, isStillValid: (() -> Bool)? = nil) {
     let work = {
         beginSyntheticKeyEvent()
         defer { endSyntheticKeyEvent() }
+        guard canPostSyntheticEvents() else {
+            log("ERROR: Synthetic event permission unavailable for Cmd+V")
+            return
+        }
         guard let source = CGEventSource(stateID: .privateState) else {
             log("ERROR: Failed to create CGEventSource for Cmd+V")
             return
@@ -523,8 +566,16 @@ private func readNewClipboardFallbackText(since startChangeCount: Int) -> String
     return trimmed.isEmpty ? nil : text
 }
 
-private func sendReturnKey(synchronous: Bool = false) {
+private func sendReturnKey(synchronous: Bool = false, isStillValid: (() -> Bool)? = nil) {
     let work = {
+        guard isStillValid?() ?? true else {
+            log("EVENT: Stale Return cancelled before dispatch")
+            return
+        }
+        guard canPostSyntheticEvents() else {
+            log("ERROR: Synthetic event permission unavailable for Return key")
+            return
+        }
         guard let source = CGEventSource(stateID: .privateState) else {
             log("ERROR: Failed to create CGEventSource for Return key")
             return
@@ -710,7 +761,7 @@ private final class HotkeyController {
            let externalPressMode = startedFromExternalPressMode,
            elapsedSinceStart <= 1.5 {
             let pressBaseline = startSnapshot
-            let pressPBCount = startPasteboardChangeCount
+            let pressPBCount = NSPasteboard.general.changeCount
             let stopTrigger = activeTrigger ?? effectiveTrigger
             let externalSpeechSec = activeStartedAt.map { max(1.0, stopTime.timeIntervalSince($0)) } ?? max(1.0, elapsedSinceStart)
             let stopFrontAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -738,8 +789,9 @@ private final class HotkeyController {
         let capturedTrigger = activeTrigger
         let capturedStartSnap = startSnapshot
         let capturedPBCount = startPasteboardChangeCount
+        let capturedGeneration = sendGeneration
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.sendGeneration == capturedGeneration else { return }
             self.micInactiveResetWorkItem = nil
             guard self.isDictating, !self.isMicAudioActive else { return }
             if capturedTrigger == .doubaoFn,
@@ -751,7 +803,7 @@ private final class HotkeyController {
                let pastedText = readNewClipboardFallbackText(since: capturedPBCount) {
                 AXUIElementSetAttributeValue(currentSnap.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 log("EVENT: Doubao clipboard fallback detected on external mic stop (pb-len=\(pastedText.count)) -> sending Cmd+V (no auto-return)")
-                sendPasteShortcut()
+                sendPasteShortcut(isStillValid: { [weak self] in self?.sendGeneration == capturedGeneration })
             }
             self.resetDictationState(reason: "mic audio stopped externally")
         }
@@ -837,9 +889,10 @@ private final class HotkeyController {
     }
 
     private func sendReturnWithVerify(snapshotAtSend: TextSnapshot?) {
-        sendReturnKey()
-        guard let beforeSend = snapshotAtSend else { return }
         let expectedGen = sendGeneration
+        let stillValid = { [weak self] in self?.sendGeneration == expectedGen }
+        sendReturnKey(isStillValid: stillValid)
+        guard let beforeSend = snapshotAtSend else { return }
         let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
             self.verifyWorkItem = nil
@@ -871,10 +924,10 @@ private final class HotkeyController {
                     return
                 }
                 log("EVENT: Text updated during Return (\(beforeSend.lengthDesc) -> \(current.lengthDesc)) -> retrying Return once")
-                sendReturnKey()
+                sendReturnKey(isStillValid: stillValid)
             } else {
                 log("EVENT: Text unchanged after Return (\(current.lengthDesc)) -> retrying Return once")
-                sendReturnKey()
+                sendReturnKey(isStillValid: stillValid)
             }
         }
         verifyWorkItem = item
@@ -974,7 +1027,7 @@ private final class HotkeyController {
         } else {
             let trigger = activeTrigger ?? effectiveTrigger
             let wasStartedByKeyboard = startedByKeyboard
-            let stopPBCount = startPasteboardChangeCount
+            let stopPBCount = NSPasteboard.general.changeCount
             clearDictationTrackingState()
             cancelPendingAutoSend()
 
@@ -1022,10 +1075,11 @@ private final class HotkeyController {
         startPasteboardChangeCount: Int
     ) {
         clipboardOnlyTimer?.cancel()
+        let watcherGeneration = sendGeneration
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
         timer.schedule(deadline: .now() + .milliseconds(100), repeating: .milliseconds(100))
         timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.sendGeneration == watcherGeneration else { return }
             let elapsedMs = Int(Date().timeIntervalSince(stopTime) * 1000.0)
             if elapsedMs > 2200 {
                 self.clipboardOnlyTimer?.cancel()
@@ -1036,14 +1090,20 @@ private final class HotkeyController {
                NSWorkspace.shared.frontmostApplication?.processIdentifier != stopSnapshot.appPID {
                 self.clipboardOnlyTimer?.cancel()
                 self.clipboardOnlyTimer = nil
+                log("EVENT: Frontmost app changed during clipboard fallback -> cancel paste")
                 return
             }
-            if let current = readFocusedTextSnapshot() {
-                if !current.isSameFocus(as: stopSnapshot) || current != stopSnapshot {
-                    self.clipboardOnlyTimer?.cancel()
-                    self.clipboardOnlyTimer = nil
-                    return
-                }
+            guard let current = readFocusedTextSnapshot() else {
+                self.clipboardOnlyTimer?.cancel()
+                self.clipboardOnlyTimer = nil
+                log("EVENT: AX focus unavailable during clipboard fallback -> cancel paste")
+                return
+            }
+            guard current.isSameFocus(as: stopSnapshot), current == stopSnapshot, sameCFRange(current.selectedRange, stopSnapshot.selectedRange) else {
+                self.clipboardOnlyTimer?.cancel()
+                self.clipboardOnlyTimer = nil
+                log("EVENT: Focused element changed during clipboard fallback -> cancel paste")
+                return
             }
             if elapsedMs >= 350,
                let pastedText = readNewClipboardFallbackText(since: startPasteboardChangeCount) {
@@ -1051,7 +1111,7 @@ private final class HotkeyController {
                 self.clipboardOnlyTimer = nil
                 AXUIElementSetAttributeValue(stopSnapshot.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 log("EVENT: Doubao clipboard fallback detected (toggle-only, pb-len=\(pastedText.count), delay=\(elapsedMs)ms) -> sending Cmd+V")
-                sendPasteShortcut()
+                sendPasteShortcut(isStillValid: { [weak self] in self?.sendGeneration == watcherGeneration })
             }
         }
         clipboardOnlyTimer = timer
@@ -1068,6 +1128,7 @@ private final class HotkeyController {
         trigger: VoiceTrigger,
         startPasteboardChangeCount: Int
     ) {
+        let watcherGeneration = sendGeneration
         guard let initialStopSnap = stopSnapshot else {
             let dynamicFallbackMs: Int
             if speechSec < 3.0 {
@@ -1078,57 +1139,95 @@ private final class HotkeyController {
                 dynamicFallbackMs = 2400
             }
             let item = DispatchWorkItem { [weak self] in
-                self?.fallbackWorkItem = nil
+                guard let self = self, self.sendGeneration == watcherGeneration else { return }
+                self.fallbackWorkItem = nil
                 if stopFrontAppPID != 0,
                    NSWorkspace.shared.frontmostApplication?.processIdentifier != stopFrontAppPID {
                     log("EVENT: Frontmost app changed during fallback -> cancel auto-send")
                     return
                 }
-                log("EVENT: Auto-send (fallback, ax unavailable, delay=\(dynamicFallbackMs)ms) -> sending Return")
-                sendReturnKey()
+                guard let current = readFocusedTextSnapshot(),
+                      current.isTextInputRole,
+                      !current.isEmptyTextInput,
+                      (stopFrontAppPID == 0 || current.appPID == stopFrontAppPID),
+                      let baselineSnapshot = baselineSnapshot else {
+                    log("EVENT: AX snapshot or baseline unavailable during fallback -> skip auto-send")
+                    return
+                }
+                guard current.isSameFocus(as: baselineSnapshot) else {
+                    log("EVENT: Focus changed during AX fallback -> cancel auto-send")
+                    return
+                }
+                guard treatExistingTextAsReady || current != baselineSnapshot else {
+                    log("EVENT: No confirmed text change during AX fallback -> skip auto-send")
+                    return
+                }
+                log("EVENT: Auto-send (fallback with verified AX focus, delay=\(dynamicFallbackMs)ms) -> sending Return")
+                self.sendReturnWithVerify(snapshotAtSend: current)
             }
             fallbackWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(dynamicFallbackMs), execute: item)
             return
         }
 
-        let alreadyUpdatedBeforeStop = !initialStopSnap.isEmptyTextInput && (treatExistingTextAsReady || initialStopSnap != baselineSnapshot)
+        let baselineMatchesStop = baselineSnapshot.map { initialStopSnap.isSameFocus(as: $0) } ?? false
+        let alreadyUpdatedBeforeStop = baselineMatchesStop
+            && !initialStopSnap.isEmptyTextInput
+            && (treatExistingTextAsReady || initialStopSnap != baselineSnapshot)
         let axFallbackMs = alreadyUpdatedBeforeStop
             ? min(maxWaitMs, 900)
             : min(maxWaitMs, max(1800, Int(speechSec * 350.0) + 1200))
         let settleThresholdMs = settleMs
-        let startSnapAtStart = baselineSnapshot
+        let startSnapAtStart = baselineMatchesStop ? baselineSnapshot : nil
         var lastObservedSnapshot = initialStopSnap
         var lastChangeTime = stopTime
         var sawPostStopChange = false
         var didApplyClipboardFallback = false
         var clipboardFallbackAtMs: Int = 0
+        var focusUnavailableTicks = 0
 
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
         timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
         timer.setEventHandler { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.sendGeneration == watcherGeneration else { return }
             let tickNow = Date()
             let elapsedSinceStopMs = Int(tickNow.timeIntervalSince(stopTime) * 1000.0)
 
             if initialStopSnap.appPID != 0,
                NSWorkspace.shared.frontmostApplication?.processIdentifier != initialStopSnap.appPID {
-                self.cancelPendingAutoSend()
+                self.cancelPendingAutoSend(reason: "frontmost app changed while waiting")
                 log("EVENT: Frontmost app changed while waiting -> cancel auto-send")
                 return
             }
 
             if let current = readFocusedTextSnapshot() {
+                focusUnavailableTicks = 0
                 if !current.isSameFocus(as: initialStopSnap) {
-                    self.cancelPendingAutoSend()
+                    self.cancelPendingAutoSend(reason: "focused element changed while waiting")
                     log("EVENT: Focused element changed while waiting -> cancel auto-send")
                     return
                 }
-                if current != lastObservedSnapshot {
+                let selectionChanged = !sameCFRange(current.selectedRange, lastObservedSnapshot.selectedRange)
+                if current != lastObservedSnapshot || selectionChanged {
+                    let onlySelectionChanged = current.text == lastObservedSnapshot.text
+                        && current.charCount == lastObservedSnapshot.charCount
+                        && selectionChanged
+                    if onlySelectionChanged {
+                        self.cancelPendingAutoSend(reason: "selection changed while waiting")
+                        log("EVENT: Selection changed while waiting -> cancel auto-send")
+                        return
+                    }
                     lastObservedSnapshot = current
                     lastChangeTime = tickNow
                     sawPostStopChange = true
                     log("AX: Text updated (\(current.lengthDesc))")
+                }
+            } else {
+                focusUnavailableTicks += 1
+                if focusUnavailableTicks >= 3 {
+                    self.cancelPendingAutoSend(reason: "AX focus unavailable while waiting")
+                    log("EVENT: AX focus unavailable for \(focusUnavailableTicks) ticks -> cancel auto-send")
+                    return
                 }
             }
 
@@ -1143,7 +1242,7 @@ private final class HotkeyController {
                 clipboardFallbackAtMs = elapsedSinceStopMs
                 AXUIElementSetAttributeValue(initialStopSnap.element, kAXFocusedAttribute as CFString, kCFBooleanTrue)
                 log("EVENT: Doubao clipboard fallback detected (pb-len=\(pastedText.count), delay=\(elapsedSinceStopMs)ms) -> sending Cmd+V")
-                sendPasteShortcut()
+                sendPasteShortcut(isStillValid: { [weak self] in self?.sendGeneration == watcherGeneration })
             }
 
             let settledMs = Int(tickNow.timeIntervalSince(lastChangeTime) * 1000.0)
@@ -1162,16 +1261,25 @@ private final class HotkeyController {
             }
             if sawPostStopChange && settledMs >= effectiveSettleMs {
                 let snapshotAtSend = lastObservedSnapshot
-                self.cancelPendingAutoSend()
+                guard !snapshotAtSend.isEmptyTextInput else {
+                    self.cancelPendingAutoSend(reason: "empty text after settle")
+                    log("EVENT: Settled snapshot is empty -> skip auto-send")
+                    return
+                }
+                self.cancelPendingAutoSend(reason: "text settled")
                 log("EVENT: Text settled (\(effectiveSettleMs)ms after update) -> sending Return")
                 self.sendReturnWithVerify(snapshotAtSend: snapshotAtSend)
             } else if elapsedSinceStopMs >= fallbackDeadlineMs {
-                self.cancelPendingAutoSend()
-                if !sawPostStopChange && lastObservedSnapshot.isEmptyTextInput && (startSnapAtStart == nil || startSnapAtStart?.isEmptyTextInput == true) {
-                    log("EVENT: Input remained empty -> skip auto-send")
+                self.cancelPendingAutoSend(reason: "auto-send deadline reached")
+                if !sawPostStopChange && !alreadyUpdatedBeforeStop {
+                    log("EVENT: No confirmed post-stop text update -> skip auto-send")
                     return
                 }
                 let snapshotAtSend = lastObservedSnapshot
+                guard !snapshotAtSend.isEmptyTextInput else {
+                    log("EVENT: Fallback snapshot is empty -> skip auto-send")
+                    return
+                }
                 log("EVENT: Auto-send (ax fallback after \(fallbackDeadlineMs)ms) -> sending Return")
                 self.sendReturnWithVerify(snapshotAtSend: snapshotAtSend)
             }
@@ -1179,16 +1287,31 @@ private final class HotkeyController {
         pollTimer = timer
         timer.resume()
     }
+
 }
 
 private let controller = HotkeyController()
 
 private let mouseButtonKey = "MicAirHotkeyMouseButton"
-private var mouseButton = UserDefaults.standard.object(forKey: mouseButtonKey) as? Int ?? 4
+private var mouseButton: Int = {
+    let defaults = UserDefaults.standard
+    let raw = defaults.object(forKey: mouseButtonKey) as? Int ?? 4
+    let normalized = normalizedMouseButton(raw)
+    if raw != normalized {
+        defaults.set(normalized, forKey: mouseButtonKey)
+        log("CONFIG: Invalid mouse button \(raw) normalized to \(normalized)")
+    }
+    return normalized
+}()
 private var mouseTap: CFMachPort?
+private var mouseTapSource: CFRunLoopSource?
 private var capturedButton: Int?
 
 private func configureMouseTap() {
+    if let source = mouseTapSource {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        mouseTapSource = nil
+    }
     if let tap = mouseTap {
         CFMachPortInvalidate(tap)
         mouseTap = nil
@@ -1222,7 +1345,10 @@ private func configureMouseTap() {
         return
     }
     mouseTap = tap
-    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+    if let source = CFMachPortCreateRunLoopSource(nil, tap, 0) {
+        mouseTapSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
     CGEvent.tapEnable(tap: tap, enable: true)
     log("MOUSE: listening for button \(mouseButton)")
 }
@@ -1232,6 +1358,7 @@ private let significantModifierFlags: CGEventFlags = [
 ]
 private let maxKeyboardSoloTapSec: TimeInterval = 0.45
 private var keyboardTap: CFMachPort?
+private var keyboardTapSource: CFRunLoopSource?
 private var pendingModifierTrigger: VoiceTrigger?
 private var pendingModifierKeyCode: CGKeyCode = 0
 private var pendingModifierDownTime: Date = .distantPast
@@ -1245,6 +1372,10 @@ private func resetPendingKeyboardTrigger() {
 }
 
 private func configureKeyboardTap() {
+    if let source = keyboardTapSource {
+        CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes)
+        keyboardTapSource = nil
+    }
     if let tap = keyboardTap {
         CFMachPortInvalidate(tap)
         keyboardTap = nil
@@ -1351,14 +1482,22 @@ private func configureKeyboardTap() {
         return
     }
     keyboardTap = tap
-    CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+    if let source = CFMachPortCreateRunLoopSource(nil, tap, 0) {
+        keyboardTapSource = source
+        CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
+    }
     CGEvent.tapEnable(tap: tap, enable: true)
     log("KEYBOARD: passive trigger listener active")
 }
 
 private var hidManager: IOHIDManager?
+private var matchedHIDDevices = Set<UInt>()
 private var permissionTimer: DispatchSourceTimer?
 private var hidRetryTimer: DispatchSourceTimer?
+
+private func hidDeviceToken(_ device: IOHIDDevice) -> UInt {
+    UInt(bitPattern: Unmanaged.passUnretained(device).toOpaque())
+}
 
 private func deviceName(_ device: IOHIDDevice) -> String {
     if let prop = IOHIDDeviceGetProperty(device, kIOHIDProductKey as CFString) as? String {
@@ -1369,16 +1508,19 @@ private func deviceName(_ device: IOHIDDevice) -> String {
 
 private let onDeviceMatched: IOHIDDeviceCallback = { _, _, _, device in
     let name = deviceName(device)
+    let token = hidDeviceToken(device)
+    matchedHIDDevices.insert(token)
     controller.connectedDeviceName = name
-    controller.isDeviceConnected = true
-    log("DEVICE CONNECTED: \(name) (VID=0x\(String(targetVendorID, radix: 16)), PID=0x\(String(targetProductID, radix: 16)))")
+    controller.isDeviceConnected = !matchedHIDDevices.isEmpty
+    log("DEVICE CONNECTED: \(name) (matched=\(matchedHIDDevices.count), VID=0x\(String(targetVendorID, radix: 16)), PID=0x\(String(targetProductID, radix: 16)))")
 }
 
 private let onDeviceRemoved: IOHIDDeviceCallback = { _, _, _, device in
     let name = deviceName(device)
-    controller.isDeviceConnected = false
-    log("DEVICE DISCONNECTED: \(name)")
-    if controller.isDictating || controller.hasPendingAutoSend {
+    matchedHIDDevices.remove(hidDeviceToken(device))
+    controller.isDeviceConnected = !matchedHIDDevices.isEmpty
+    log("DEVICE DISCONNECTED: \(name) (remaining=\(matchedHIDDevices.count))")
+    if matchedHIDDevices.isEmpty, controller.isDictating || controller.hasPendingAutoSend {
         controller.resetDictationState(reason: "device disconnected")
     }
 }
@@ -1585,7 +1727,7 @@ private func audioDeviceName(_ deviceID: AudioDeviceID) -> String {
     var name: Unmanaged<CFString>?
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
     if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &name) == noErr,
-       let cfStr = name?.takeRetainedValue() {
+       let cfStr = name?.takeUnretainedValue() {
         return cfStr as String
     }
     return ""
@@ -1600,7 +1742,7 @@ private func audioDeviceUID(_ deviceID: AudioDeviceID) -> String? {
     var uid: Unmanaged<CFString>?
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
     if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid) == noErr,
-       let cfStr = uid?.takeRetainedValue() {
+       let cfStr = uid?.takeUnretainedValue() {
         let str = cfStr as String
         return str.isEmpty ? nil : str
     }
@@ -1670,6 +1812,7 @@ private final class CoreAudioMicMonitor {
     private var systemChangeBlock: AudioObjectPropertyListenerBlock?
     private var previousNonMicAirInputUID: String?
     private var wasMicAirAudioPresent: Bool = false
+    private var didSwitchDefaultInput: Bool = false
     private var pendingDefaultSyncWorkItem: DispatchWorkItem?
 
     var autoDefaultInputEnabled: Bool {
@@ -1683,7 +1826,7 @@ private final class CoreAudioMicMonitor {
             UserDefaults.standard.set(newValue, forKey: autoDefaultInputDefaultsKey)
             log("AUDIO: Auto default input \(newValue ? "enabled" : "disabled")")
             if newValue {
-                syncDefaultInputNow()
+                syncDefaultInputNow(force: true)
             }
         }
     }
@@ -1736,16 +1879,14 @@ private final class CoreAudioMicMonitor {
 
         let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
         let micAirInputs = allInputs.filter { isMicAirAudioDevice($0) }
-        var targets: [AudioDeviceID]
-        if micAirInputs.isEmpty {
-            targets = allInputs
-        } else {
-            targets = micAirInputs
-            if let defaultID = defaultInputAudioDevice(),
-               deviceHasInputChannels(defaultID),
-               !targets.contains(defaultID) {
-                targets.append(defaultID)
-            }
+        // When Mic Air is absent, only observe the current default input.
+        // Watching every microphone makes an unrelated app (for example a
+        // video call on a Bluetooth headset) look like Mic Air dictation.
+        var targets = micAirInputs
+        if let defaultID = defaultInputAudioDevice(),
+           allInputs.contains(defaultID),
+           !targets.contains(defaultID) {
+            targets.append(defaultID)
         }
 
         let runningBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
@@ -1782,7 +1923,7 @@ private final class CoreAudioMicMonitor {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(200), execute: item)
     }
 
-    private func syncDefaultInputNow() {
+    private func syncDefaultInputNow(force: Bool = false) {
         let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
         let micAirInput = allInputs.first { isMicAirAudioDevice($0) }
         let currentDefault = defaultInputAudioDevice()
@@ -1796,8 +1937,22 @@ private final class CoreAudioMicMonitor {
         }
 
         if let micAirID = micAirInput {
+            let newlyConnected = !wasMicAirAudioPresent
+            if newlyConnected {
+                previousNonMicAirInputUID = nil
+                didSwitchDefaultInput = false
+            }
             wasMicAirAudioPresent = true
-            if currentDefault != micAirID {
+            // Set the device on first appearance, or after an explicit user
+            // action. A later manual choice of another microphone is respected
+            // until the user explicitly asks us to switch again.
+            if currentDefault != micAirID, !newlyConnected, !force,
+               let currentDefault, !isMicAirAudioDevice(currentDefault),
+               let uid = audioDeviceUID(currentDefault) {
+                previousNonMicAirInputUID = uid
+                didSwitchDefaultInput = true
+            }
+            if (newlyConnected || force), currentDefault != micAirID {
                 let prevName: String
                 if let cur = currentDefault, !isMicAirAudioDevice(cur) {
                     prevName = audioDeviceName(cur)
@@ -1809,7 +1964,8 @@ private final class CoreAudioMicMonitor {
                 }
                 let status = setDefaultInputAudioDevice(micAirID)
                 if status == noErr {
-                    log("AUDIO: Switched default input -> \(audioDeviceName(micAirID)) (previous: \(prevName))")
+                    didSwitchDefaultInput = previousNonMicAirInputUID != nil
+                    log("AUDIO: Switched default input -> \(audioDeviceName(micAirID)) (previous: \(prevName), reason=\(newlyConnected ? "connected" : "explicit"))")
                 } else {
                     log("AUDIO ERROR: Failed to set default input to \(audioDeviceName(micAirID)) (status=\(status))")
                 }
@@ -1819,6 +1975,7 @@ private final class CoreAudioMicMonitor {
 
         if wasMicAirAudioPresent {
             wasMicAirAudioPresent = false
+            let shouldRestore = didSwitchDefaultInput
             let restoreTarget: AudioDeviceID? =
                 previousNonMicAirInputUID.flatMap { prevUID in
                     allInputs.first { audioDeviceUID($0) == prevUID }
@@ -1827,7 +1984,7 @@ private final class CoreAudioMicMonitor {
                 ?? allInputs.first { audioDeviceTransportType($0) != kAudioDeviceTransportTypeVirtual }
                 ?? allInputs.first
 
-            if let target = restoreTarget, currentDefault != target {
+            if shouldRestore, let target = restoreTarget, let currentDefault, isMicAirAudioDevice(currentDefault), currentDefault != target {
                 let status = setDefaultInputAudioDevice(target)
                 if status == noErr {
                     log("AUDIO: Mic Air disconnected, restored default input -> \(audioDeviceName(target))")
@@ -1835,6 +1992,7 @@ private final class CoreAudioMicMonitor {
                     log("AUDIO ERROR: Failed to restore default input to \(audioDeviceName(target)) (status=\(status))")
                 }
             }
+            didSwitchDefaultInput = false
         } else if let cur = currentDefault, !isMicAirAudioDevice(cur), let uid = audioDeviceUID(cur) {
             previousNonMicAirInputUID = uid
         }
@@ -1842,6 +2000,28 @@ private final class CoreAudioMicMonitor {
 
     private func updateMicActiveState() {
         controller.isMicAudioActive = watchedDevices.contains { isAudioDeviceRunningSomewhere($0) }
+    }
+
+    func restorePreviousDefaultInputIfNeeded() {
+        guard autoDefaultInputEnabled, wasMicAirAudioPresent, didSwitchDefaultInput else { return }
+        let inputs = allAudioDevices().filter { deviceHasInputChannels($0) }
+        let current = defaultInputAudioDevice()
+        guard let current, isMicAirAudioDevice(current) else { return }
+        let restoreTarget = previousNonMicAirInputUID.flatMap { uid in
+            inputs.first { audioDeviceUID($0) == uid }
+        }
+        ?? inputs.first { audioDeviceTransportType($0) == kAudioDeviceTransportTypeBuiltIn }
+        ?? inputs.first { audioDeviceTransportType($0) != kAudioDeviceTransportTypeVirtual }
+        ?? inputs.first
+        guard let target = restoreTarget, target != current else { return }
+        let status = setDefaultInputAudioDevice(target)
+        if status == noErr {
+            log("AUDIO: App exiting, restored default input -> \(audioDeviceName(target))")
+        } else {
+            log("AUDIO ERROR: Failed to restore default input on exit (status=\(status))")
+        }
+        wasMicAirAudioPresent = false
+        didSwitchDefaultInput = false
     }
 }
 
@@ -1852,6 +2032,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private let menu = NSMenu()
     private var inputSourceObserver: NSObjectProtocol?
     private var sleepObserver: NSObjectProtocol?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        micMonitor.restorePreviousDefaultInputIfNeeded()
+        permissionTimer?.cancel()
+        hidRetryTimer?.cancel()
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -1963,8 +2149,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         stateItem.isEnabled = false
         menu.addItem(stateItem)
 
-        if !AXIsProcessTrusted() {
-            let permItem = NSMenuItem(title: "⚠️ 开启辅助功能权限...", action: #selector(openAccessibilitySettings), keyEquivalent: "")
+        if !AXIsProcessTrusted() || !canPostSyntheticEvents() {
+            let permissionTitle = AXIsProcessTrusted()
+                ? "⚠️ 允许事件注入（辅助功能）..."
+                : "⚠️ 开启辅助功能权限..."
+            let permItem = NSMenuItem(title: permissionTitle, action: #selector(openAccessibilitySettings), keyEquivalent: "")
             permItem.target = self
             menu.addItem(permItem)
         }
@@ -2103,7 +2292,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func selectMouseButton(_ sender: NSMenuItem) {
-        mouseButton = sender.tag
+        mouseButton = normalizedMouseButton(sender.tag)
         UserDefaults.standard.set(mouseButton, forKey: mouseButtonKey)
         configureMouseTap()
     }
@@ -2141,33 +2330,115 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 }
 
-private func parseArgs() -> (settleMs: Int, maxWaitMs: Int, timeoutSec: Int, testTrigger: VoiceTrigger?, testReturn: Bool) {
+private func runSelfTest() -> Bool {
+    var failures: [String] = []
+    func check(_ condition: @autoclosure () -> Bool, _ name: String) {
+        if !condition() { failures.append(name) }
+    }
+
+    check(normalizedMouseButton(0) == 0, "mouse button 0 remains disabled")
+    check(normalizedMouseButton(3) == 3, "mouse button 3 remains valid")
+    check(normalizedMouseButton(4) == 4, "mouse button 4 remains valid")
+    check(normalizedMouseButton(2) == 4, "invalid mouse button falls back to 4")
+
+    let systemElement = AXUIElementCreateSystemWide()
+    let emptyText = TextSnapshot(
+        text: "",
+        charCount: nil,
+        appPID: 1,
+        element: systemElement,
+        role: kAXTextFieldRole as String,
+        subrole: "",
+        selectedRange: CFRange(location: 0, length: 0),
+        isRangeSettable: true
+    )
+    let oneCharacter = TextSnapshot(
+        text: nil,
+        charCount: 1,
+        appPID: 1,
+        element: systemElement,
+        role: kAXTextFieldRole as String,
+        subrole: "",
+        selectedRange: nil,
+        isRangeSettable: false
+    )
+    let zeroCharacters = TextSnapshot(
+        text: nil,
+        charCount: 0,
+        appPID: 1,
+        element: systemElement,
+        role: kAXTextFieldRole as String,
+        subrole: "",
+        selectedRange: nil,
+        isRangeSettable: false
+    )
+    check(emptyText.isEmptyTextInput, "empty AX value is empty")
+    check(!oneCharacter.isEmptyTextInput, "one AX character is not empty")
+    check(zeroCharacters.isEmptyTextInput, "zero AX characters are empty")
+    check(isLikelyNewlineInsertion(before: emptyText, after: TextSnapshot(
+        text: "\n",
+        charCount: nil,
+        appPID: 1,
+        element: systemElement,
+        role: kAXTextFieldRole as String,
+        subrole: "",
+        selectedRange: nil,
+        isRangeSettable: false
+    )), "newline insertion is detected")
+
+    check(VoiceTrigger.doubaoFn.matchesPhysicalKeyCode(63), "Fn key mapping")
+    check(VoiceTrigger.wetypeControl.matchesPhysicalKeyCode(59), "left Control mapping")
+    check(VoiceTrigger.wetypeControl.matchesPhysicalKeyCode(62), "right Control mapping")
+    check(VoiceTrigger.appleDictation.matchesPhysicalKeyCode(176), "F5 mapping")
+    check(HotkeyMode(rawValue: "auto-send") == .toggleAndSend, "auto-send mode parsing")
+    check(HotkeyMode(rawValue: "toggle-only") == .toggleOnly, "toggle-only mode parsing")
+
+    if failures.isEmpty {
+        log("SELF-TEST: PASS (\(canPostSyntheticEvents() ? "event-post-access=granted" : "event-post-access=not-granted"))")
+        return true
+    }
+    log("SELF-TEST: FAIL (\(failures.count)): \(failures.joined(separator: ", "))")
+    return false
+}
+
+private func parseArgs() -> (
+    settleMs: Int,
+    maxWaitMs: Int,
+    timeoutSec: Int,
+    testTrigger: VoiceTrigger?,
+    testReturn: Bool,
+    selfTest: Bool
+) {
     var settleMs = 280
     var maxWaitMs = 4500
     var timeoutSec = 180
     var testTrigger: VoiceTrigger?
     var testReturn = false
+    var selfTest = false
     let args = CommandLine.arguments
     var i = 1
     while i < args.count {
         switch args[i] {
         case "--settle-ms":
             if i + 1 < args.count, let parsed = Int(args[i + 1]), parsed >= 0 {
-                settleMs = parsed
+                settleMs = min(parsed, 10_000)
+                if parsed != settleMs { log("WARN: --settle-ms capped at 10000ms") }
                 i += 1
             } else {
                 log("WARN: Invalid --settle-ms argument, using default 280ms")
             }
         case "--max-wait-ms":
             if i + 1 < args.count, let parsed = Int(args[i + 1]), parsed > 0 {
-                maxWaitMs = parsed
+                maxWaitMs = min(parsed, 120_000)
+                if parsed != maxWaitMs { log("WARN: --max-wait-ms capped at 120000ms") }
                 i += 1
             } else {
                 log("WARN: Invalid --max-wait-ms argument, using default 4500ms")
             }
         case "--timeout-sec":
             if i + 1 < args.count, let parsed = Int(args[i + 1]), parsed > 0 {
-                timeoutSec = parsed
+                timeoutSec = min(parsed, 86_400)
+                if parsed != timeoutSec { log("WARN: --timeout-sec capped at 86400s") }
                 i += 1
             } else {
                 log("WARN: Invalid --timeout-sec argument, using default 180s")
@@ -2184,6 +2455,8 @@ private func parseArgs() -> (settleMs: Int, maxWaitMs: Int, timeoutSec: Int, tes
             testTrigger = .appleDictation
         case "--test-return":
             testReturn = true
+        case "--self-test":
+            selfTest = true
         default:
             if !args[i].hasPrefix("-psn_") {
                 log("WARN: Unknown argument '\(args[i])'")
@@ -2191,13 +2464,17 @@ private func parseArgs() -> (settleMs: Int, maxWaitMs: Int, timeoutSec: Int, tes
         }
         i += 1
     }
-    return (settleMs, maxWaitMs, timeoutSec, testTrigger, testReturn)
+    return (settleMs, maxWaitMs, timeoutSec, testTrigger, testReturn, selfTest)
 }
 
 private let config = parseArgs()
 controller.settleMs = config.settleMs
 controller.maxWaitMs = config.maxWaitMs
 controller.sessionTimeoutSec = config.timeoutSec
+
+if config.selfTest {
+    exit(runSelfTest() ? 0 : 1)
+}
 
 if let trigger = config.testTrigger {
     log("TEST: Sending \(trigger.rawValue) tap")

@@ -7,6 +7,12 @@ APP_DIR="${APP_DIR:-${HOME}/Applications/MicAirHotkey.app}"
 MACOS_DIR="${APP_DIR}/Contents/MacOS"
 PLIST_PATH="${APP_DIR}/Contents/Info.plist"
 BIN_PATH="${MACOS_DIR}/MicAirHotkey"
+MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+SWIFT_ARCH="${SWIFT_ARCH:-$(uname -m)}"
+case "${SWIFT_ARCH}" in
+    arm64|x86_64) ;;
+    *) echo "Unsupported SWIFT_ARCH=${SWIFT_ARCH}; use arm64 or x86_64" >&2; exit 2 ;;
+esac
 
 mkdir -p "${MACOS_DIR}"
 
@@ -39,7 +45,7 @@ cat > "${PLIST_PATH}" << 'EOF'
 </plist>
 EOF
 
-swiftc -O "${SCRIPT_DIR}/main.swift" -o "${BIN_PATH}"
+swiftc -O -target "${SWIFT_ARCH}-apple-macos${MACOSX_DEPLOYMENT_TARGET}" "${SCRIPT_DIR}/main.swift" -o "${BIN_PATH}"
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 
@@ -53,4 +59,4 @@ fi
 
 codesign --force --deep --sign "${SIGN_ID}" "${APP_DIR}"
 codesign --verify --deep --strict "${APP_DIR}"
-echo "Built & signed (${SIGN_ID}): ${APP_DIR}"
+echo "Built & signed (${SIGN_ID}) for ${SWIFT_ARCH}, macOS ${MACOSX_DEPLOYMENT_TARGET}: ${APP_DIR}"
