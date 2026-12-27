@@ -525,6 +525,10 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
 
 private func sendPasteShortcut(synchronous: Bool = false, isStillValid: (() -> Bool)? = nil) {
     let work = {
+        guard isStillValid?() ?? true else {
+            log("EVENT: Stale Cmd+V cancelled before dispatch")
+            return
+        }
         beginSyntheticKeyEvent()
         defer { endSyntheticKeyEvent() }
         guard canPostSyntheticEvents() else {
@@ -761,7 +765,7 @@ private final class HotkeyController {
            let externalPressMode = startedFromExternalPressMode,
            elapsedSinceStart <= 1.5 {
             let pressBaseline = startSnapshot
-            let pressPBCount = NSPasteboard.general.changeCount
+            let pressPBCount = startPasteboardChangeCount
             let stopTrigger = activeTrigger ?? effectiveTrigger
             let externalSpeechSec = activeStartedAt.map { max(1.0, stopTime.timeIntervalSince($0)) } ?? max(1.0, elapsedSinceStart)
             let stopFrontAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
@@ -1099,7 +1103,7 @@ private final class HotkeyController {
                 log("EVENT: AX focus unavailable during clipboard fallback -> cancel paste")
                 return
             }
-            guard current.isSameFocus(as: stopSnapshot), current == stopSnapshot, sameCFRange(current.selectedRange, stopSnapshot.selectedRange) else {
+            guard current.isSameFocus(as: stopSnapshot), current == stopSnapshot else {
                 self.clipboardOnlyTimer?.cancel()
                 self.clipboardOnlyTimer = nil
                 log("EVENT: Focused element changed during clipboard fallback -> cancel paste")
@@ -1146,24 +1150,32 @@ private final class HotkeyController {
                     log("EVENT: Frontmost app changed during fallback -> cancel auto-send")
                     return
                 }
-                guard let current = readFocusedTextSnapshot(),
-                      current.isTextInputRole,
-                      !current.isEmptyTextInput,
-                      (stopFrontAppPID == 0 || current.appPID == stopFrontAppPID),
-                      let baselineSnapshot = baselineSnapshot else {
-                    log("EVENT: AX snapshot or baseline unavailable during fallback -> skip auto-send")
+                if let current = readFocusedTextSnapshot() {
+                    guard current.isTextInputRole,
+                          !current.isEmptyTextInput,
+                          (stopFrontAppPID == 0 || current.appPID == stopFrontAppPID) else {
+                        log("EVENT: AX snapshot invalid or empty during fallback -> skip auto-send")
+                        return
+                    }
+                    if let baselineSnapshot = baselineSnapshot {
+                        guard current.isSameFocus(as: baselineSnapshot) else {
+                            log("EVENT: Focus changed during AX fallback -> cancel auto-send")
+                            return
+                        }
+                        guard treatExistingTextAsReady || current != baselineSnapshot else {
+                            log("EVENT: No confirmed text change during AX fallback -> skip auto-send")
+                            return
+                        }
+                    }
+                    log("EVENT: Auto-send (fallback with verified AX focus, delay=\(dynamicFallbackMs)ms) -> sending Return")
+                    self.sendReturnWithVerify(snapshotAtSend: current)
+                } else if baselineSnapshot != nil {
+                    log("EVENT: AX focus disappeared during fallback -> skip auto-send")
                     return
+                } else {
+                    log("EVENT: Auto-send (fallback, ax unavailable, delay=\(dynamicFallbackMs)ms) -> sending Return")
+                    sendReturnKey(isStillValid: { [weak self] in self?.sendGeneration == watcherGeneration })
                 }
-                guard current.isSameFocus(as: baselineSnapshot) else {
-                    log("EVENT: Focus changed during AX fallback -> cancel auto-send")
-                    return
-                }
-                guard treatExistingTextAsReady || current != baselineSnapshot else {
-                    log("EVENT: No confirmed text change during AX fallback -> skip auto-send")
-                    return
-                }
-                log("EVENT: Auto-send (fallback with verified AX focus, delay=\(dynamicFallbackMs)ms) -> sending Return")
-                self.sendReturnWithVerify(snapshotAtSend: current)
             }
             fallbackWorkItem = item
             DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(dynamicFallbackMs), execute: item)
@@ -1208,19 +1220,23 @@ private final class HotkeyController {
                     return
                 }
                 let selectionChanged = !sameCFRange(current.selectedRange, lastObservedSnapshot.selectedRange)
-                if current != lastObservedSnapshot || selectionChanged {
-                    let onlySelectionChanged = current.text == lastObservedSnapshot.text
-                        && current.charCount == lastObservedSnapshot.charCount
-                        && selectionChanged
-                    if onlySelectionChanged {
+                if current != lastObservedSnapshot {
+                    lastObservedSnapshot = current
+                    lastChangeTime = tickNow
+                    sawPostStopChange = true
+                    log("AX: Text updated (\(current.lengthDesc))")
+                } else if selectionChanged {
+                    // Only cancel on an explicit caret jump while idle (both ranges empty
+                    // and no post-stop text update yet), so IME composition commit/caret
+                    // finalization never falsely cancels auto-send.
+                    let wasCaret = (lastObservedSnapshot.selectedRange?.length ?? 0) == 0
+                    let isCaret = (current.selectedRange?.length ?? 0) == 0
+                    if !sawPostStopChange && wasCaret && isCaret {
                         self.cancelPendingAutoSend(reason: "selection changed while waiting")
                         log("EVENT: Selection changed while waiting -> cancel auto-send")
                         return
                     }
                     lastObservedSnapshot = current
-                    lastChangeTime = tickNow
-                    sawPostStopChange = true
-                    log("AX: Text updated (\(current.lengthDesc))")
                 }
             } else {
                 focusUnavailableTicks += 1
@@ -1727,7 +1743,7 @@ private func audioDeviceName(_ deviceID: AudioDeviceID) -> String {
     var name: Unmanaged<CFString>?
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
     if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &name) == noErr,
-       let cfStr = name?.takeUnretainedValue() {
+       let cfStr = name?.takeRetainedValue() {
         return cfStr as String
     }
     return ""
@@ -1742,7 +1758,7 @@ private func audioDeviceUID(_ deviceID: AudioDeviceID) -> String? {
     var uid: Unmanaged<CFString>?
     var size = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
     if AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &uid) == noErr,
-       let cfStr = uid?.takeUnretainedValue() {
+       let cfStr = uid?.takeRetainedValue() {
         let str = cfStr as String
         return str.isEmpty ? nil : str
     }
@@ -1910,7 +1926,7 @@ private final class CoreAudioMicMonitor {
 
     func ensureMicAirDefaultInputIfEnabled() {
         guard autoDefaultInputEnabled else { return }
-        syncDefaultInputNow()
+        syncDefaultInputNow(force: true)
     }
 
     private func scheduleSyncDefaultInput() {
@@ -1944,13 +1960,13 @@ private final class CoreAudioMicMonitor {
             }
             wasMicAirAudioPresent = true
             // Set the device on first appearance, or after an explicit user
-            // action. A later manual choice of another microphone is respected
-            // until the user explicitly asks us to switch again.
+            // action (e.g., pressing the Mic Air button or re-enabling the toggle).
+            // A later manual choice of another microphone is respected until then.
             if currentDefault != micAirID, !newlyConnected, !force,
                let currentDefault, !isMicAirAudioDevice(currentDefault),
                let uid = audioDeviceUID(currentDefault) {
                 previousNonMicAirInputUID = uid
-                didSwitchDefaultInput = true
+                didSwitchDefaultInput = false
             }
             if (newlyConnected || force), currentDefault != micAirID {
                 let prevName: String
@@ -1984,7 +2000,7 @@ private final class CoreAudioMicMonitor {
                 ?? allInputs.first { audioDeviceTransportType($0) != kAudioDeviceTransportTypeVirtual }
                 ?? allInputs.first
 
-            if shouldRestore, let target = restoreTarget, let currentDefault, isMicAirAudioDevice(currentDefault), currentDefault != target {
+            if shouldRestore, let target = restoreTarget, currentDefault != target {
                 let status = setDefaultInputAudioDevice(target)
                 if status == noErr {
                     log("AUDIO: Mic Air disconnected, restored default input -> \(audioDeviceName(target))")
