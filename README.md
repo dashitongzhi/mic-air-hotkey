@@ -183,6 +183,12 @@ launchctl kickstart -k gui/$(id -u)/com.kral.mic-air-hotkey
 
 ---
 
+## 社区与致谢
+
+- 感谢 [LINUX DO](https://linux.do) 社区的支持与交流，欢迎各位佬友反馈问题、交流用法或提交 PR。
+
+---
+
 ## License
 
 本项目基于 [MIT License](./LICENSE) 开源。
