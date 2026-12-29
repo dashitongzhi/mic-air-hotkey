@@ -1,0 +1,38 @@
+cask "mic-air-hotkey" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "https://github.com/dashitongzhi/mic-air-hotkey/archive/refs/tags/v#{version}.tar.gz"
+  name "MicAirHotkey"
+  desc "Turn Insta360 Mic Air or mouse side button into a macOS voice dictation & auto-send hotkey"
+  homepage "https://github.com/dashitongzhi/mic-air-hotkey"
+
+  depends_on macos: ">= :ventura"
+
+  preflight do
+    system_command "/bin/bash",
+                   args:         ["#{staged_path}/mic-air-hotkey-#{version}/build.sh"],
+                   env:          {
+                     "APP_DIR" => "#{staged_path}/MicAirHotkey.app",
+                   },
+                   must_succeed: true
+  end
+
+  app "MicAirHotkey.app"
+
+  uninstall launchctl: "com.kral.mic-air-hotkey",
+            quit:      "com.kral.mic-air-hotkey"
+
+  zap trash: [
+    "~/Library/Caches/com.kral.mic-air-hotkey",
+    "~/Library/LaunchAgents/com.kral.mic-air-hotkey.plist",
+    "~/Library/Logs/MicAirHotkey.log",
+    "~/Library/Preferences/com.kral.mic-air-hotkey.plist",
+  ]
+
+  caveats <<~EOS
+    Grant Accessibility and Input Monitoring permissions to MicAirHotkey in:
+      System Settings -> Privacy & Security
+    Permissions take effect automatically without restarting the app.
+  EOS
+end

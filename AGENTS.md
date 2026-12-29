@@ -5,6 +5,7 @@
 ## Architecture
 - `main.swift` : Complete Swift implementation (`IOHIDManager` interception, multi-IME detection, CoreAudio sync, AX text-settle & auto-send)
 - `build.sh` : Compiles and packages `MicAirHotkey.app` (defaults to `~/Applications/MicAirHotkey.app`, override via `APP_DIR`)
+- `Distribution/mic-air-hotkey.rb.in` : Homebrew Cask template for local source build
 - `README.md` / `使用说明.md` : Public and Chinese usage docs
 
 ## Verification Commands

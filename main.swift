@@ -10,11 +10,19 @@ import ApplicationServices
 private let targetVendorID = 0x10d6   // 4310 (Actions / Insta360 Mic Air RX)
 private let targetProductID = 0x4803  // 18435
 private let usagePageConsumer: UInt32 = 0x0C
+private let usageConsumerControl: UInt32 = 0x01
 private let usageVolumeIncrement: UInt32 = 0xE9
 private let triggerSelectionDefaultsKey = "MicAirHotkeyTriggerSelection"
 private let lastMatchedTriggerDefaultsKey = "MicAirHotkeyLastMatchedTrigger"
+private let customShortcutDefaultsKey = "MicAirHotkeyCustomShortcut"
 private let autoDefaultInputDefaultsKey = "MicAirHotkeyAutoDefaultInput"
+private let pausedDefaultsKey = "MicAirHotkeyPaused"
+private let mouseMultiTapDefaultsKey = "MicAirHotkeyMouseMultiTap"
 private let launchAgentLabel = "com.kral.mic-air-hotkey"
+private let axMessagingTimeoutSec: Float = 0.05
+private let singleInstanceLockDir: String = {
+    NSHomeDirectory() + "/Library/Caches/\(launchAgentLabel)"
+}()
 
 private let logFilePath: String = {
     let configured = ProcessInfo.processInfo.environment["MIC_AIR_HOTKEY_LOG_PATH"]
@@ -47,8 +55,194 @@ private func canPostSyntheticEvents() -> Bool {
     return AXIsProcessTrusted()
 }
 
+private func isSecureInputActive() -> Bool {
+    IsSecureEventInputEnabled()
+}
+
+private func monotonicTimeMs() -> Int64 {
+    Int64(AudioConvertHostTimeToNanos(AudioGetCurrentHostTime()) / 1_000_000)
+}
+
+private func hostTimeToMonotonicMs(_ ticks: UInt64) -> Int64 {
+    ticks != 0 ? Int64(AudioConvertHostTimeToNanos(ticks) / 1_000_000) : monotonicTimeMs()
+}
+
 private func normalizedMouseButton(_ value: Int) -> Int {
     [0, 3, 4].contains(value) ? value : 4
+}
+
+private final class SingleInstanceLock {
+    private var fd: Int32 = -1
+
+    func acquire(directory: String = singleInstanceLockDir) -> Bool {
+        if fd >= 0 { return true }
+        do {
+            try FileManager.default.createDirectory(
+                atPath: directory,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+        } catch {
+            return false
+        }
+        let path = (directory as NSString).appendingPathComponent("instance.lock")
+        let descriptor = Darwin.open(path, O_CREAT | O_RDWR | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard descriptor >= 0 else { return false }
+        var st = stat()
+        guard fstat(descriptor, &st) == 0,
+              st.st_uid == getuid(),
+              (st.st_mode & S_IFMT) == S_IFREG,
+              flock(descriptor, LOCK_EX | LOCK_NB) == 0 else {
+            Darwin.close(descriptor)
+            return false
+        }
+        fd = descriptor
+        return true
+    }
+
+    deinit {
+        if fd >= 0 {
+            Darwin.close(fd)
+        }
+    }
+}
+
+private let userPointerEventTypes: [CGEventType] = [
+    .leftMouseDown,
+    .rightMouseDown,
+    .scrollWheel
+]
+private let userKeyboardEventTypes: [CGEventType] = [
+    .keyDown,
+    .flagsChanged
+]
+
+private func currentEventCounters(_ types: [CGEventType]) -> [UInt32] {
+    types.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
+}
+
+private struct UserActivityGuard {
+    let initialPointerStamp: [UInt32]
+    private var keyboardBaselineStamp: [UInt32]?
+    private var keyboardBaselineSynthVersion: UInt64?
+
+    init(pointerStamp: [UInt32]) {
+        self.initialPointerStamp = pointerStamp
+    }
+
+    mutating func detectIntervention(
+        pointerStamp: [UInt32],
+        keyboardStamp: [UInt32],
+        syntheticActive: Bool,
+        syntheticVersion: UInt64
+    ) -> String? {
+        if pointerStamp != initialPointerStamp {
+            return "pointer/scroll activity"
+        }
+        if syntheticActive {
+            keyboardBaselineStamp = nil
+            keyboardBaselineSynthVersion = nil
+            return nil
+        }
+        if keyboardBaselineStamp == nil || keyboardBaselineSynthVersion != syntheticVersion {
+            keyboardBaselineStamp = keyboardStamp
+            keyboardBaselineSynthVersion = syntheticVersion
+            return nil
+        }
+        if keyboardStamp != keyboardBaselineStamp {
+            return "keyboard activity"
+        }
+        return nil
+    }
+}
+
+private enum MultiTapAction: Int, Equatable {
+    case single = 1
+    case double = 2
+    case triple = 3
+}
+
+private struct MultiTapRecognizer {
+    private(set) var count: Int = 0
+    private(set) var isDown: Bool = false
+    private(set) var deadlineMs: Int64?
+    private var downTimeMs: Int64 = 0
+    private var lastTimeMs: Int64 = 0
+    private var blockedUntilMs: Int64 = -1
+
+    let intervalMs: Int64
+    let maxHoldMs: Int64 = 700
+    let minEdgeGapMs: Int64 = 80
+    let postReleaseGraceMs: Int64 = 140
+    let doubleTripleGraceMs: Int64 = 80
+    let resolveLatenessLimitMs: Int64 = 200
+
+    init(intervalMs: Int64 = 320) {
+        self.intervalMs = intervalMs
+    }
+
+    func isBlocked(at nowMs: Int64) -> Bool {
+        nowMs <= blockedUntilMs
+    }
+
+    mutating func interrupt(at nowMs: Int64) {
+        reset()
+        lastTimeMs = max(lastTimeMs, nowMs)
+        blockedUntilMs = lastTimeMs + intervalMs + doubleTripleGraceMs
+    }
+
+    private mutating func reset() {
+        count = 0
+        isDown = false
+        deadlineMs = nil
+    }
+
+    mutating func update(pressed: Bool, at nowMs: Int64) {
+        guard nowMs >= lastTimeMs else {
+            interrupt(at: lastTimeMs)
+            return
+        }
+        lastTimeMs = nowMs
+        if isBlocked(at: nowMs) {
+            if pressed { interrupt(at: nowMs) }
+            return
+        }
+        guard pressed != isDown else { return }
+        if pressed {
+            if let deadline = deadlineMs, nowMs > deadline {
+                interrupt(at: nowMs)
+                return
+            }
+            guard count < 3, count == 0 || nowMs - downTimeMs >= minEdgeGapMs else {
+                interrupt(at: nowMs)
+                return
+            }
+            downTimeMs = nowMs
+            isDown = true
+            deadlineMs = nowMs + maxHoldMs
+        } else {
+            guard nowMs - downTimeMs < maxHoldMs else {
+                interrupt(at: nowMs)
+                return
+            }
+            isDown = false
+            count += 1
+            let grace: Int64 = count == 2 ? doubleTripleGraceMs : 0
+            deadlineMs = max(downTimeMs + intervalMs, nowMs + postReleaseGraceMs) + grace
+        }
+    }
+
+    mutating func resolve(at nowMs: Int64) -> MultiTapAction? {
+        guard let deadline = deadlineMs, nowMs >= deadline else { return nil }
+        guard nowMs >= lastTimeMs, !isDown, nowMs - deadline <= resolveLatenessLimitMs else {
+            interrupt(at: nowMs)
+            return nil
+        }
+        lastTimeMs = nowMs
+        let resolved = MultiTapAction(rawValue: count)
+        reset()
+        return resolved
+    }
 }
 
 private func trimLogFileIfNeeded() {
@@ -109,12 +303,261 @@ private enum PressSource: String, CaseIterable {
     }
 }
 
-private enum VoiceTrigger: String {
-    case doubaoFn = "doubao-fn"
-    case wetypeControl = "wetype-control"
-    case chatterflyOption = "chatterfly-option"
-    case chatterflyRightOption = "chatterfly-right-option"
-    case appleDictation = "apple-dictation"
+private struct CustomShortcut: Codable, Equatable {
+    let keyCode: CGKeyCode
+    let modifiersRawValue: UInt64
+
+    static let allowedModifierMask: CGEventFlags = [
+        .maskControl, .maskAlternate, .maskShift, .maskCommand
+    ]
+
+    static let codexDefault = CustomShortcut(
+        keyCode: 2, // D
+        modifiers: [.maskControl, .maskAlternate]
+    )
+
+    private struct StandaloneModifierInfo {
+        let keyCode: CGKeyCode
+        let logicalFlag: CGEventFlags
+        let downFlags: CGEventFlags
+        let label: String
+    }
+
+    private static let standaloneModifiers: [StandaloneModifierInfo] = [
+        StandaloneModifierInfo(
+            keyCode: 59,
+            logicalFlag: .maskControl,
+            downFlags: [.maskControl, CGEventFlags(rawValue: UInt64(NX_DEVICELCTLKEYMASK))],
+            label: "左 ⌃"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 62,
+            logicalFlag: .maskControl,
+            downFlags: [.maskControl, CGEventFlags(rawValue: UInt64(NX_DEVICERCTLKEYMASK))],
+            label: "右 ⌃"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 58,
+            logicalFlag: .maskAlternate,
+            downFlags: [.maskAlternate, CGEventFlags(rawValue: UInt64(NX_DEVICELALTKEYMASK))],
+            label: "左 ⌥"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 61,
+            logicalFlag: .maskAlternate,
+            downFlags: [.maskAlternate, CGEventFlags(rawValue: UInt64(NX_DEVICERALTKEYMASK))],
+            label: "右 ⌥"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 56,
+            logicalFlag: .maskShift,
+            downFlags: [.maskShift, CGEventFlags(rawValue: UInt64(NX_DEVICELSHIFTKEYMASK))],
+            label: "左 ⇧"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 60,
+            logicalFlag: .maskShift,
+            downFlags: [.maskShift, CGEventFlags(rawValue: UInt64(NX_DEVICERSHIFTKEYMASK))],
+            label: "右 ⇧"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 55,
+            logicalFlag: .maskCommand,
+            downFlags: [.maskCommand, CGEventFlags(rawValue: UInt64(NX_DEVICELCMDKEYMASK))],
+            label: "左 ⌘"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 54,
+            logicalFlag: .maskCommand,
+            downFlags: [.maskCommand, CGEventFlags(rawValue: UInt64(NX_DEVICERCMDKEYMASK))],
+            label: "右 ⌘"
+        ),
+        StandaloneModifierInfo(
+            keyCode: 63,
+            logicalFlag: .maskSecondaryFn,
+            downFlags: .maskSecondaryFn,
+            label: "Fn"
+        )
+    ]
+
+    private static let chordModifierOrder: [(CGKeyCode, CGEventFlags)] = [
+        (59, .maskControl),
+        (58, .maskAlternate),
+        (56, .maskShift),
+        (55, .maskCommand)
+    ]
+
+    private static let safeBareSpecialKeys: Set<CGKeyCode> = [
+        64, 71, 79, 80, 90,
+        96, 97, 98, 99, 100, 101, 103, 105, 106, 107, 109, 111, 113, 114,
+        115, 116, 117, 118, 119, 120, 121, 122, 123, 124, 125, 126, 176
+    ]
+
+    init(keyCode: CGKeyCode, modifiers: CGEventFlags = []) {
+        self.keyCode = keyCode
+        self.modifiersRawValue = modifiers.intersection(Self.allowedModifierMask).rawValue
+    }
+
+    var modifiers: CGEventFlags {
+        CGEventFlags(rawValue: modifiersRawValue)
+    }
+
+    private var standaloneInfo: StandaloneModifierInfo? {
+        Self.standaloneModifiers.first { $0.keyCode == keyCode }
+    }
+
+    var isStandaloneModifier: Bool {
+        standaloneInfo != nil
+    }
+
+    var standaloneLogicalFlag: CGEventFlags {
+        standaloneInfo?.logicalFlag ?? []
+    }
+
+    var standaloneDownFlags: CGEventFlags {
+        standaloneInfo?.downFlags ?? []
+    }
+
+    var isValid: Bool {
+        guard (keyCode < 128 || keyCode == 176), keyCode != 57 else { return false }
+        guard modifiers.isSubset(of: Self.allowedModifierMask) else { return false }
+        if isStandaloneModifier {
+            return modifiers.isEmpty
+        }
+        return !modifiers.isEmpty || Self.safeBareSpecialKeys.contains(keyCode)
+    }
+
+    static func standaloneLogicalFlag(for keyCode: CGKeyCode) -> CGEventFlags? {
+        standaloneModifiers.first { $0.keyCode == keyCode }?.logicalFlag
+    }
+
+    struct EventStep: Equatable {
+        let keyCode: CGKeyCode
+        let isDown: Bool
+        let flags: CGEventFlags
+        let isModifier: Bool
+    }
+
+    var chordSteps: [EventStep] {
+        guard isValid else { return [] }
+        if let info = standaloneInfo {
+            return [
+                EventStep(keyCode: info.keyCode, isDown: true, flags: info.downFlags, isModifier: true),
+                EventStep(keyCode: info.keyCode, isDown: false, flags: [], isModifier: true)
+            ]
+        }
+        let activeChord = Self.chordModifierOrder.filter { modifiers.contains($0.1) }
+        var held: CGEventFlags = []
+        var steps: [EventStep] = []
+        for (modKey, flag) in activeChord {
+            held.insert(flag)
+            steps.append(EventStep(keyCode: modKey, isDown: true, flags: held, isModifier: true))
+        }
+        steps.append(EventStep(keyCode: keyCode, isDown: true, flags: modifiers, isModifier: false))
+        steps.append(EventStep(keyCode: keyCode, isDown: false, flags: modifiers, isModifier: false))
+        for (modKey, flag) in activeChord.reversed() {
+            held.remove(flag)
+            steps.append(EventStep(keyCode: modKey, isDown: false, flags: held, isModifier: true))
+        }
+        return steps
+    }
+
+    var displayString: String {
+        if let info = standaloneInfo {
+            return info.label
+        }
+        var prefix = ""
+        if modifiers.contains(.maskControl) { prefix += "⌃" }
+        if modifiers.contains(.maskAlternate) { prefix += "⌥" }
+        if modifiers.contains(.maskShift) { prefix += "⇧" }
+        if modifiers.contains(.maskCommand) { prefix += "⌘" }
+        return prefix + Self.keyName(for: keyCode)
+    }
+
+    private static func keyName(for keyCode: CGKeyCode) -> String {
+        let named: [CGKeyCode: String] = [
+            36: "↩", 48: "⇥", 49: "Space", 51: "⌫", 53: "Esc",
+            64: "F17", 71: "Clear", 76: "⌤", 79: "F18", 80: "F19", 90: "F20",
+            96: "F5", 97: "F6", 98: "F7", 99: "F3", 100: "F8", 101: "F9",
+            103: "F11", 105: "F13", 106: "F16", 107: "F14", 109: "F10",
+            111: "F12", 113: "F15", 114: "Help", 115: "Home", 116: "PgUp",
+            117: "⌦", 118: "F4", 119: "End", 120: "F2", 121: "PgDn",
+            122: "F1", 123: "←", 124: "→", 125: "↓", 126: "↑", 176: "F5(听写)"
+        ]
+        if let label = named[keyCode] { return label }
+        if let input = TISCopyCurrentASCIICapableKeyboardLayoutInputSource()?.takeRetainedValue(),
+           let raw = TISGetInputSourceProperty(input, kTISPropertyUnicodeKeyLayoutData) {
+            let data = Unmanaged<CFData>.fromOpaque(raw).takeUnretainedValue()
+            if let bytes = CFDataGetBytePtr(data) {
+                let layout = UnsafeRawPointer(bytes).assumingMemoryBound(to: UCKeyboardLayout.self)
+                var deadKeyState: UInt32 = 0
+                var length = 0
+                var chars = [UniChar](repeating: 0, count: 8)
+                let status = UCKeyTranslate(
+                    layout,
+                    keyCode,
+                    UInt16(kUCKeyActionDisplay),
+                    0,
+                    UInt32(LMGetKbdType()),
+                    OptionBits(kUCKeyTranslateNoDeadKeysMask),
+                    &deadKeyState,
+                    chars.count,
+                    &length,
+                    &chars
+                )
+                if status == noErr, length > 0 {
+                    return String(utf16CodeUnits: chars, count: length).uppercased()
+                }
+            }
+        }
+        return "Key(\(keyCode))"
+    }
+
+    static func load(from defaults: UserDefaults = .standard) -> CustomShortcut {
+        guard let data = defaults.data(forKey: customShortcutDefaultsKey),
+              let decoded = try? JSONDecoder().decode(CustomShortcut.self, from: data),
+              decoded.isValid else {
+            return .codexDefault
+        }
+        return decoded
+    }
+
+    func save(to defaults: UserDefaults = .standard) {
+        if let data = try? JSONEncoder().encode(self) {
+            defaults.set(data, forKey: customShortcutDefaultsKey)
+        }
+    }
+}
+
+private enum VoiceTrigger: Equatable {
+    case doubaoFn
+    case wetypeControl
+    case chatterflyOption
+    case chatterflyRightOption
+    case appleDictation
+    case custom(CustomShortcut)
+
+    init?(builtInRawValue: String) {
+        switch builtInRawValue {
+        case "doubao-fn": self = .doubaoFn
+        case "wetype-control": self = .wetypeControl
+        case "chatterfly-option": self = .chatterflyOption
+        case "chatterfly-right-option": self = .chatterflyRightOption
+        case "apple-dictation": self = .appleDictation
+        default: return nil
+        }
+    }
+
+    var rawValue: String {
+        switch self {
+        case .doubaoFn: return "doubao-fn"
+        case .wetypeControl: return "wetype-control"
+        case .chatterflyOption: return "chatterfly-option"
+        case .chatterflyRightOption: return "chatterfly-right-option"
+        case .appleDictation: return "apple-dictation"
+        case .custom(let shortcut): return "custom(\(shortcut.displayString))"
+        }
+    }
 
     var displayName: String {
         switch self {
@@ -123,6 +566,7 @@ private enum VoiceTrigger: String {
         case .chatterflyOption: return "Chatterfly (左 Option)"
         case .chatterflyRightOption: return "Chatterfly (右 Option)"
         case .appleDictation: return "Apple 听写 (F5)"
+        case .custom(let shortcut): return "自定义 (\(shortcut.displayString))"
         }
     }
 
@@ -133,6 +577,7 @@ private enum VoiceTrigger: String {
         case .chatterflyOption: return 58
         case .chatterflyRightOption: return 61
         case .appleDictation: return 176
+        case .custom(let shortcut): return shortcut.keyCode
         }
     }
 
@@ -142,7 +587,16 @@ private enum VoiceTrigger: String {
             return false
         case .doubaoFn, .wetypeControl, .chatterflyOption, .chatterflyRightOption:
             return true
+        case .custom(let shortcut):
+            return shortcut.isStandaloneModifier
         }
+    }
+
+    var chordShortcut: CustomShortcut? {
+        if case .custom(let shortcut) = self, !shortcut.isStandaloneModifier {
+            return shortcut
+        }
+        return nil
     }
 
     var downFlags: CGEventFlags {
@@ -157,6 +611,8 @@ private enum VoiceTrigger: String {
             return [.maskAlternate, CGEventFlags(rawValue: UInt64(NX_DEVICERALTKEYMASK))]
         case .appleDictation:
             return []
+        case .custom(let shortcut):
+            return shortcut.standaloneDownFlags
         }
     }
 
@@ -170,6 +626,8 @@ private enum VoiceTrigger: String {
             return .maskAlternate
         case .appleDictation:
             return []
+        case .custom(let shortcut):
+            return shortcut.standaloneLogicalFlag
         }
     }
 
@@ -185,7 +643,18 @@ private enum VoiceTrigger: String {
             return keyCode == 61
         case .appleDictation:
             return keyCode == 176
+        case .custom(let shortcut):
+            return keyCode == shortcut.keyCode
         }
+    }
+
+    func matchesPhysicalKeyDown(_ keyCode: CGKeyCode, activeMods: CGEventFlags) -> Bool {
+        guard !isModifierKey, matchesPhysicalKeyCode(keyCode) else { return false }
+        let normalizedMods = activeMods.subtracting(.maskSecondaryFn)
+        if let chord = chordShortcut {
+            return normalizedMods == chord.modifiers
+        }
+        return normalizedMods.isEmpty
     }
 }
 
@@ -196,8 +665,9 @@ private enum TriggerSelection: String {
     case chatterflyOption = "chatterfly-option"
     case chatterflyRightOption = "chatterfly-right-option"
     case appleDictation = "apple-dictation"
+    case custom = "custom"
 
-    var fixedTrigger: VoiceTrigger? {
+    func fixedTrigger(customShortcut: CustomShortcut) -> VoiceTrigger? {
         switch self {
         case .auto: return nil
         case .doubaoFn: return .doubaoFn
@@ -205,6 +675,7 @@ private enum TriggerSelection: String {
         case .chatterflyOption: return .chatterflyOption
         case .chatterflyRightOption: return .chatterflyRightOption
         case .appleDictation: return .appleDictation
+        case .custom: return .custom(customShortcut)
         }
     }
 }
@@ -325,6 +796,7 @@ private struct TextSnapshot: Equatable {
 private func readFocusedTextSnapshot() -> TextSnapshot? {
     guard AXIsProcessTrusted() else { return nil }
     let systemWide = AXUIElementCreateSystemWide()
+    AXUIElementSetMessagingTimeout(systemWide, axMessagingTimeoutSec)
     var focusedObj: CFTypeRef?
     let focusedErr = AXUIElementCopyAttributeValue(systemWide, kAXFocusedUIElementAttribute as CFString, &focusedObj)
     guard focusedErr == .success, let focusedObj = focusedObj else {
@@ -334,6 +806,7 @@ private func readFocusedTextSnapshot() -> TextSnapshot? {
         return nil
     }
     let focusedElement = unsafeBitCast(focusedObj, to: AXUIElement.self)
+    AXUIElementSetMessagingTimeout(focusedElement, axMessagingTimeoutSec)
 
     var pid: pid_t = 0
     if AXUIElementGetPid(focusedElement, &pid) != .success || pid == 0 {
@@ -411,10 +884,13 @@ private let syntheticEventMarker: Int64 = 0x4D41484B // "MAHK"
 private let syntheticKeyWindowLock = NSLock()
 private var syntheticKeyInFlightCount: Int = 0
 private var syntheticKeyIgnoreUntil: CFAbsoluteTime = 0
+private var syntheticEventVersion: UInt64 = 0
+private var lastSyntheticKeyEndMonotonicMs: Int64 = 0
 
 private func beginSyntheticKeyEvent() {
     syntheticKeyWindowLock.lock()
     syntheticKeyInFlightCount += 1
+    syntheticEventVersion &+= 1
     syntheticKeyWindowLock.unlock()
 }
 
@@ -422,32 +898,69 @@ private func endSyntheticKeyEvent(cooldownSec: Double = 0.15) {
     syntheticKeyWindowLock.lock()
     syntheticKeyInFlightCount = max(0, syntheticKeyInFlightCount - 1)
     syntheticKeyIgnoreUntil = max(syntheticKeyIgnoreUntil, CFAbsoluteTimeGetCurrent() + cooldownSec)
+    syntheticEventVersion &+= 1
+    lastSyntheticKeyEndMonotonicMs = monotonicTimeMs()
     syntheticKeyWindowLock.unlock()
+}
+
+private func syntheticEventWindowState() -> (active: Bool, version: UInt64, lastEndMs: Int64) {
+    syntheticKeyWindowLock.lock()
+    let active = syntheticKeyInFlightCount > 0 || CFAbsoluteTimeGetCurrent() < syntheticKeyIgnoreUntil
+    let version = syntheticEventVersion
+    let lastEndMs = lastSyntheticKeyEndMonotonicMs
+    syntheticKeyWindowLock.unlock()
+    return (active, version, lastEndMs)
 }
 
 private func isInSyntheticKeyEventWindow() -> Bool {
-    syntheticKeyWindowLock.lock()
-    let active = syntheticKeyInFlightCount > 0 || CFAbsoluteTimeGetCurrent() < syntheticKeyIgnoreUntil
-    syntheticKeyWindowLock.unlock()
-    return active
+    syntheticEventWindowState().active
+}
+
+private func buildKeyTapEvents(source: CGEventSource, virtualKey: CGKeyCode, flags: CGEventFlags = []) -> [CGEvent]? {
+    guard let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true),
+          let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) else {
+        return nil
+    }
+    down.flags = flags
+    down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+    up.flags = flags
+    up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+    return [down, up]
+}
+
+private func buildChordEvents(source: CGEventSource, shortcut: CustomShortcut) -> [CGEvent]? {
+    let steps = shortcut.chordSteps
+    guard !steps.isEmpty else { return nil }
+    var events: [CGEvent] = []
+    events.reserveCapacity(steps.count)
+    for step in steps {
+        guard let ev = CGEvent(keyboardEventSource: source, virtualKey: step.keyCode, keyDown: step.isDown) else {
+            return nil
+        }
+        if step.isModifier {
+            ev.type = .flagsChanged
+        }
+        ev.flags = step.flags
+        ev.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+        events.append(ev)
+    }
+    return events
 }
 
 private func sendKeyTap(source: CGEventSource, virtualKey: CGKeyCode, holdUs: useconds_t = 15_000) {
-    if let down = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: true) {
-        down.flags = []
-        down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-        down.post(tap: .cghidEventTap)
-    }
+    guard let events = buildKeyTapEvents(source: source, virtualKey: virtualKey) else { return }
+    events[0].post(tap: .cghidEventTap)
     usleep(holdUs)
-    if let up = CGEvent(keyboardEventSource: source, virtualKey: virtualKey, keyDown: false) {
-        up.flags = []
-        up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-        up.post(tap: .cghidEventTap)
-    }
+    events[1].post(tap: .cghidEventTap)
 }
 
 private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false, wakeMode: IMEWakeMode = .none) {
     let work = {
+        guard !isSecureInputActive() else {
+            log("EVENT: Blocked synthetic \(trigger.rawValue) while Secure Event Input is active")
+            DispatchQueue.main.async { controller.recordSecureInputBlock() }
+            return
+        }
         beginSyntheticKeyEvent()
         defer { endSyntheticKeyEvent() }
         guard canPostSyntheticEvents() else {
@@ -478,41 +991,91 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
             sendKeyTap(source: source, virtualKey: 51, holdUs: 15_000)
             usleep(80_000)
         }
-        if trigger.isModifierKey {
+        if let chord = trigger.chordShortcut {
+            let heldPhysicalMods = CGEventSource.flagsState(.combinedSessionState)
+                .intersection(CustomShortcut.allowedModifierMask.union(.maskSecondaryFn))
+            guard heldPhysicalMods.isEmpty else {
+                log("EVENT: Skipping synthetic chord \(trigger.rawValue) because physical modifiers are held")
+                return
+            }
+            guard let events = buildChordEvents(source: source, shortcut: chord) else {
+                log("ERROR: Failed to construct chord CGEvents for \(trigger.rawValue)")
+                return
+            }
+            for (idx, event) in events.enumerated() {
+                event.post(tap: .cghidEventTap)
+                if idx + 1 < events.count {
+                    usleep(12_000)
+                }
+            }
+        } else if trigger.isModifierKey {
             let currentFlags = CGEventSource.flagsState(.combinedSessionState)
             let downFlags = currentFlags.union(trigger.downFlags)
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
-                down.type = .flagsChanged
-                down.flags = downFlags
-                down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-                down.post(tap: .cghidEventTap)
-            } else {
-                log("ERROR: Failed to create keyDown CGEvent for \(trigger.rawValue)")
+            guard let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true),
+                  let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) else {
+                log("ERROR: Failed to construct modifier CGEvents for \(trigger.rawValue)")
+                return
             }
+            down.type = .flagsChanged
+            down.flags = downFlags
+            down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+            down.post(tap: .cghidEventTap)
             usleep(65_000)
-            if let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) {
-                up.type = .flagsChanged
-                up.flags = CGEventSource.flagsState(.combinedSessionState).subtracting(trigger.downFlags)
-                up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-                up.post(tap: .cghidEventTap)
-            } else {
-                log("ERROR: Failed to create keyUp CGEvent for \(trigger.rawValue)")
-            }
+            up.type = .flagsChanged
+            up.flags = CGEventSource.flagsState(.combinedSessionState).subtracting(trigger.downFlags)
+            up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
+            up.post(tap: .cghidEventTap)
         } else {
-            if let down = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: true) {
-                down.flags = []
-                down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-                down.post(tap: .cghidEventTap)
-            } else {
-                log("ERROR: Failed to create keyDown CGEvent for \(trigger.rawValue)")
+            guard let events = buildKeyTapEvents(source: source, virtualKey: trigger.virtualKey) else {
+                log("ERROR: Failed to construct key CGEvents for \(trigger.rawValue)")
+                return
             }
+            events[0].post(tap: .cghidEventTap)
             usleep(30_000)
-            if let up = CGEvent(keyboardEventSource: source, virtualKey: trigger.virtualKey, keyDown: false) {
-                up.flags = []
-                up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-                up.post(tap: .cghidEventTap)
-            } else {
-                log("ERROR: Failed to create keyUp CGEvent for \(trigger.rawValue)")
+            events[1].post(tap: .cghidEventTap)
+        }
+    }
+    if synchronous {
+        keyEventQueue.sync(execute: work)
+    } else {
+        keyEventQueue.async(execute: work)
+    }
+}
+
+private func sendShortcutCommand(
+    shortcut: CustomShortcut,
+    label: String,
+    synchronous: Bool = false,
+    isStillValid: (() -> Bool)? = nil
+) {
+    let work = {
+        guard isStillValid?() ?? true else {
+            log("EVENT: Stale \(label) cancelled before dispatch")
+            return
+        }
+        guard !isSecureInputActive() else {
+            log("EVENT: Blocked synthetic \(label) while Secure Event Input is active")
+            DispatchQueue.main.async { controller.recordSecureInputBlock() }
+            return
+        }
+        beginSyntheticKeyEvent()
+        defer { endSyntheticKeyEvent() }
+        guard canPostSyntheticEvents() else {
+            log("ERROR: Synthetic event permission unavailable for \(label)")
+            return
+        }
+        guard let source = CGEventSource(stateID: .privateState) else {
+            log("ERROR: Failed to create CGEventSource for \(label)")
+            return
+        }
+        guard let events = buildChordEvents(source: source, shortcut: shortcut) else {
+            log("ERROR: Failed to construct CGEvents for \(label)")
+            return
+        }
+        for (idx, event) in events.enumerated() {
+            event.post(tap: .cghidEventTap)
+            if idx + 1 < events.count {
+                usleep(12_000)
             }
         }
     }
@@ -524,42 +1087,21 @@ private func sendModifierTap(_ trigger: VoiceTrigger, synchronous: Bool = false,
 }
 
 private func sendPasteShortcut(synchronous: Bool = false, isStillValid: (() -> Bool)? = nil) {
-    let work = {
-        guard isStillValid?() ?? true else {
-            log("EVENT: Stale Cmd+V cancelled before dispatch")
-            return
-        }
-        beginSyntheticKeyEvent()
-        defer { endSyntheticKeyEvent() }
-        guard canPostSyntheticEvents() else {
-            log("ERROR: Synthetic event permission unavailable for Cmd+V")
-            return
-        }
-        guard let source = CGEventSource(stateID: .privateState) else {
-            log("ERROR: Failed to create CGEventSource for Cmd+V")
-            return
-        }
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: true) {
-            down.flags = .maskCommand
-            down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-            down.post(tap: .cghidEventTap)
-        } else {
-            log("ERROR: Failed to create Cmd+V keyDown CGEvent")
-        }
-        usleep(20_000)
-        if let up = CGEvent(keyboardEventSource: source, virtualKey: 9, keyDown: false) {
-            up.flags = .maskCommand
-            up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-            up.post(tap: .cghidEventTap)
-        } else {
-            log("ERROR: Failed to create Cmd+V keyUp CGEvent")
-        }
-    }
-    if synchronous {
-        keyEventQueue.sync(execute: work)
-    } else {
-        keyEventQueue.async(execute: work)
-    }
+    sendShortcutCommand(
+        shortcut: CustomShortcut(keyCode: 9, modifiers: .maskCommand),
+        label: "Cmd+V",
+        synchronous: synchronous,
+        isStillValid: isStillValid
+    )
+}
+
+private func sendUndoShortcut(synchronous: Bool = false, isStillValid: (() -> Bool)? = nil) {
+    sendShortcutCommand(
+        shortcut: CustomShortcut(keyCode: 6, modifiers: .maskCommand),
+        label: "Cmd+Z",
+        synchronous: synchronous,
+        isStillValid: isStillValid
+    )
 }
 
 private func readNewClipboardFallbackText(since startChangeCount: Int) -> String? {
@@ -576,6 +1118,13 @@ private func sendReturnKey(synchronous: Bool = false, isStillValid: (() -> Bool)
             log("EVENT: Stale Return cancelled before dispatch")
             return
         }
+        guard !isSecureInputActive() else {
+            log("EVENT: Blocked synthetic Return while Secure Event Input is active")
+            DispatchQueue.main.async { controller.recordSecureInputBlock() }
+            return
+        }
+        beginSyntheticKeyEvent()
+        defer { endSyntheticKeyEvent() }
         guard canPostSyntheticEvents() else {
             log("ERROR: Synthetic event permission unavailable for Return key")
             return
@@ -584,21 +1133,13 @@ private func sendReturnKey(synchronous: Bool = false, isStillValid: (() -> Bool)
             log("ERROR: Failed to create CGEventSource for Return key")
             return
         }
-        if let down = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: true) {
-            down.flags = []
-            down.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-            down.post(tap: .cghidEventTap)
-        } else {
-            log("ERROR: Failed to create Return keyDown CGEvent")
+        guard let events = buildKeyTapEvents(source: source, virtualKey: 36) else {
+            log("ERROR: Failed to construct Return CGEvents")
+            return
         }
+        events[0].post(tap: .cghidEventTap)
         usleep(20_000)
-        if let up = CGEvent(keyboardEventSource: source, virtualKey: 36, keyDown: false) {
-            up.flags = []
-            up.setIntegerValueField(.eventSourceUserData, value: syntheticEventMarker)
-            up.post(tap: .cghidEventTap)
-        } else {
-            log("ERROR: Failed to create Return keyUp CGEvent")
-        }
+        events[1].post(tap: .cghidEventTap)
     }
     if synchronous {
         keyEventQueue.sync(execute: work)
@@ -611,7 +1152,7 @@ private final class HotkeyController {
     var settleMs: Int = 280
     var maxWaitMs: Int = 4500
     var sessionTimeoutSec: Int = 180
-    private let debounceMs: Double = 150
+    private let debounceMs: Int64 = 150
 
     var triggerSelection: TriggerSelection = {
         if let raw = UserDefaults.standard.string(forKey: triggerSelectionDefaultsKey),
@@ -627,9 +1168,77 @@ private final class HotkeyController {
         }
     }
 
+    var customShortcut: CustomShortcut = CustomShortcut.load() {
+        didSet {
+            customShortcut.save()
+            log("CUSTOM SHORTCUT CHANGED: \(customShortcut.displayString)")
+            onStateChanged?()
+        }
+    }
+
+    var isPaused: Bool = UserDefaults.standard.bool(forKey: pausedDefaultsKey) {
+        didSet {
+            guard oldValue != isPaused else { return }
+            UserDefaults.standard.set(isPaused, forKey: pausedDefaultsKey)
+            log("STATE: Interception \(isPaused ? "paused" : "resumed")")
+            if isPaused {
+                resetDictationState(reason: "paused")
+                cancelPendingMouseMultiTap(reason: "paused")
+            }
+            applyPauseState?()
+            onStateChanged?()
+        }
+    }
+
+    var isMenuOpen: Bool = false {
+        didSet {
+            if isMenuOpen {
+                cancelPendingMouseMultiTap(reason: "menu opened")
+            }
+        }
+    }
+
+    var isRecordingShortcut: Bool = false {
+        didSet {
+            if isRecordingShortcut {
+                cancelPendingMouseMultiTap(reason: "shortcut recorder opened")
+            }
+        }
+    }
+
+    var isScreenLocked: Bool = false {
+        didSet {
+            if isScreenLocked {
+                resetDictationState(reason: "screen locked")
+                cancelPendingMouseMultiTap(reason: "screen locked")
+            }
+        }
+    }
+
+    var isSessionInactive: Bool = false {
+        didSet {
+            if isSessionInactive {
+                resetDictationState(reason: "session inactive")
+                cancelPendingMouseMultiTap(reason: "session inactive")
+            }
+        }
+    }
+
+    private(set) var secureInputBlockCount: Int = 0
+    private(set) var userActivityCancelCount: Int = 0
+    private(set) var coreAudioRestartCount: Int = 0
+
+    func recordSecureInputBlock() {
+        secureInputBlockCount += 1
+    }
+
+    func recordCoreAudioRestart() {
+        coreAudioRestartCount += 1
+    }
+
     private(set) var lastMatchedTrigger: VoiceTrigger = {
         if let raw = UserDefaults.standard.string(forKey: lastMatchedTriggerDefaultsKey),
-           let saved = VoiceTrigger(rawValue: raw) {
+           let saved = VoiceTrigger(builtInRawValue: raw) {
             return saved
         }
         return .doubaoFn
@@ -640,7 +1249,7 @@ private final class HotkeyController {
     }
 
     var effectiveTrigger: VoiceTrigger {
-        if let fixed = triggerSelection.fixedTrigger {
+        if let fixed = triggerSelection.fixedTrigger(customShortcut: customShortcut) {
             return fixed
         }
         let detected = detectCurrentInputMethodTrigger()
@@ -655,7 +1264,7 @@ private final class HotkeyController {
     }
 
     var cachedKeyboardTrigger: VoiceTrigger {
-        activeTrigger ?? triggerSelection.fixedTrigger ?? lastMatchedTrigger
+        activeTrigger ?? triggerSelection.fixedTrigger(customShortcut: customShortcut) ?? lastMatchedTrigger
     }
 
     var isDeviceConnected: Bool = false {
@@ -686,9 +1295,10 @@ private final class HotkeyController {
         isAwaitingAutoSend || verifyWorkItem != nil
     }
     var onStateChanged: (() -> Void)?
+    var applyPauseState: (() -> Void)?
 
     private var activeTrigger: VoiceTrigger?
-    private var lastPressTimestamp: Date = .distantPast
+    private var lastPressMonotonicMs: Int64 = -10_000
     private var speechStartTime: Date = .distantPast
     private var startSnapshot: TextSnapshot?
     private var startPasteboardChangeCount: Int = NSPasteboard.general.changeCount
@@ -705,6 +1315,176 @@ private final class HotkeyController {
     private var verifyWorkItem: DispatchWorkItem?
     private var pollTimer: DispatchSourceTimer?
     private var clipboardOnlyTimer: DispatchSourceTimer?
+    private var mouseMultiTap = MultiTapRecognizer()
+    private var mouseMultiTapWorkItem: DispatchWorkItem?
+    private var mouseMultiTapStartPID: pid_t = 0
+    private var mouseMultiTapActivityGuard: UserActivityGuard?
+
+    private var isInteractionBlocked: Bool {
+        isPaused || isMenuOpen || isRecordingShortcut || isScreenLocked || isSessionInactive
+    }
+
+    func cancelPendingMouseMultiTap(reason: String? = nil) {
+        let hadPending = mouseMultiTap.deadlineMs != nil || mouseMultiTapWorkItem != nil
+        mouseMultiTapWorkItem?.cancel()
+        mouseMultiTapWorkItem = nil
+        mouseMultiTap.interrupt(at: monotonicTimeMs())
+        mouseMultiTapStartPID = 0
+        mouseMultiTapActivityGuard = nil
+        if hadPending, let reason = reason {
+            log("MOUSE MULTI-TAP: Cancelled (\(reason))")
+        }
+    }
+
+    func handleMouseMultiTapEdge(pressed: Bool, at eventTimeMs: Int64) {
+        guard !isInteractionBlocked else {
+            cancelPendingMouseMultiTap(reason: "interaction blocked")
+            return
+        }
+        let nowMs = monotonicTimeMs()
+        let timestampMs = abs(nowMs - eventTimeMs) < 500 ? eventTimeMs : nowMs
+        if abs(nowMs - eventTimeMs) >= 500 {
+            cancelPendingMouseMultiTap(reason: "stale mouse event timestamp")
+            return
+        }
+
+        let isFirstEdge = mouseMultiTap.deadlineMs == nil && !mouseMultiTap.isBlocked(at: timestampMs)
+        if pressed && isFirstEdge {
+            mouseMultiTapStartPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            mouseMultiTapActivityGuard = UserActivityGuard(pointerStamp: currentEventCounters(userPointerEventTypes))
+        } else if mouseMultiTapStartPID != 0 {
+            let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+            if currentPID != mouseMultiTapStartPID {
+                cancelPendingMouseMultiTap(reason: "frontmost app changed")
+                return
+            }
+            if var guardState = mouseMultiTapActivityGuard {
+                let synth = syntheticEventWindowState()
+                if let intervention = guardState.detectIntervention(
+                    pointerStamp: currentEventCounters(userPointerEventTypes),
+                    keyboardStamp: currentEventCounters(userKeyboardEventTypes),
+                    syntheticActive: synth.active,
+                    syntheticVersion: synth.version
+                ) {
+                    mouseMultiTapActivityGuard = guardState
+                    userActivityCancelCount += 1
+                    cancelPendingMouseMultiTap(reason: intervention)
+                    return
+                }
+                mouseMultiTapActivityGuard = guardState
+            }
+        }
+
+        mouseMultiTapWorkItem?.cancel()
+        mouseMultiTapWorkItem = nil
+        mouseMultiTap.update(pressed: pressed, at: timestampMs)
+
+        guard let deadlineMs = mouseMultiTap.deadlineMs else {
+            mouseMultiTapStartPID = 0
+            mouseMultiTapActivityGuard = nil
+            return
+        }
+
+        let delayMs = max(1, Int(deadlineMs + 18 - monotonicTimeMs()))
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.mouseMultiTapWorkItem = nil
+            guard !self.isInteractionBlocked else {
+                self.cancelPendingMouseMultiTap(reason: "interaction blocked at resolve")
+                return
+            }
+            let resolveNowMs = monotonicTimeMs()
+            if self.mouseMultiTapStartPID != 0 {
+                let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+                if currentPID != self.mouseMultiTapStartPID {
+                    self.cancelPendingMouseMultiTap(reason: "frontmost app changed before resolve")
+                    return
+                }
+            }
+            if var guardState = self.mouseMultiTapActivityGuard {
+                let synth = syntheticEventWindowState()
+                if let intervention = guardState.detectIntervention(
+                    pointerStamp: currentEventCounters(userPointerEventTypes),
+                    keyboardStamp: currentEventCounters(userKeyboardEventTypes),
+                    syntheticActive: synth.active,
+                    syntheticVersion: synth.version
+                ) {
+                    self.mouseMultiTapActivityGuard = guardState
+                    self.userActivityCancelCount += 1
+                    self.cancelPendingMouseMultiTap(reason: "\(intervention) before resolve")
+                    return
+                }
+                self.mouseMultiTapActivityGuard = guardState
+            }
+            let action = self.mouseMultiTap.resolve(at: resolveNowMs)
+            self.mouseMultiTapStartPID = 0
+            self.mouseMultiTapActivityGuard = nil
+            guard let action = action else { return }
+            switch action {
+            case .single:
+                self.handleVoicePress(from: .mouse, eventTimeMs: resolveNowMs)
+            case .double:
+                self.handleManualSendShortcut(source: "mouse-double-tap")
+            case .triple:
+                self.handleManualUndoShortcut(source: "mouse-triple-tap")
+            }
+        }
+        mouseMultiTapWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(delayMs), execute: item)
+    }
+
+    private func handleManualSendShortcut(source: String) {
+        guard !isInteractionBlocked else { return }
+        guard !isSecureInputActive() else {
+            recordSecureInputBlock()
+            log("EVENT: Manual send blocked by Secure Event Input (source=\(source))")
+            return
+        }
+        cancelPendingAutoSend(reason: "manual send (\(source))")
+        let snap = readFocusedTextSnapshot()
+        if snap?.isEmptyTextInput == true {
+            log("EVENT: Manual send skipped on empty input (source=\(source))")
+            return
+        }
+        log("EVENT: Manual send (source=\(source), ax=\(snap?.lengthDesc ?? "unavailable")) -> sending Return")
+        sendReturnWithVerify(snapshotAtSend: snap)
+    }
+
+    private func handleManualUndoShortcut(source: String) {
+        guard !isInteractionBlocked else { return }
+        guard !isSecureInputActive() else {
+            recordSecureInputBlock()
+            log("EVENT: Manual undo blocked by Secure Event Input (source=\(source))")
+            return
+        }
+        cancelPendingAutoSend(reason: "manual undo (\(source))")
+        log("EVENT: Manual undo (source=\(source)) -> sending Cmd+Z")
+        sendUndoShortcut()
+    }
+
+    func diagnosticSummary() -> String {
+        let os = ProcessInfo.processInfo.operatingSystemVersion
+        let osString = "\(os.majorVersion).\(os.minorVersion).\(os.patchVersion)"
+        #if arch(arm64)
+        let arch = "arm64"
+        #elseif arch(x86_64)
+        let arch = "x86_64"
+        #else
+        let arch = "unknown"
+        #endif
+        let inputMonGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
+        let stateDesc = isPaused ? "paused" : (isDictating ? "dictating" : (isMicAudioActive ? "mic-active" : "idle"))
+        let devDesc = isDeviceConnected ? "connected" : "disconnected"
+        let lines = [
+            "MicAirHotkey v5 · macOS \(osString) (\(arch))",
+            "State: \(stateDesc) | Device: \(devDesc) (HID seized: \(isHIDSeized ? "yes" : "no"))",
+            "Modes: mic=\(PressSource.mic.mode().rawValue), mouse=\(PressSource.mouse.mode().rawValue) (btn=\(mouseButton), multi-tap=\(mouseMultiTapEnabled ? "on" : "off"))",
+            "Trigger: selection=\(triggerSelection.rawValue), effective=\(effectiveTrigger.rawValue), custom=\(customShortcut.displayString)",
+            "Permissions: AX=\(AXIsProcessTrusted() ? "yes" : "no"), PostEvent=\(canPostSyntheticEvents() ? "yes" : "no"), InputMonitoring=\(inputMonGranted ? "yes" : "no")",
+            "Counters: audioRestarts=\(coreAudioRestartCount), secureBlocks=\(secureInputBlockCount), userCancels=\(userActivityCancelCount)"
+        ]
+        return lines.joined(separator: "\n")
+    }
 
     private func clearDictationTrackingState() {
         timeoutWorkItem?.cancel()
@@ -850,6 +1630,7 @@ private final class HotkeyController {
     }
 
     func handleKeyboardTriggerTap(_ trigger: VoiceTrigger, pressedAt: Date) {
+        guard !isInteractionBlocked else { return }
         let expected = activeTrigger ?? effectiveTrigger
         guard trigger == expected else { return }
 
@@ -938,16 +1719,41 @@ private final class HotkeyController {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(400), execute: item)
     }
 
-    func handleVoicePress(from source: PressSource) {
+    func handleVoicePress(from source: PressSource, eventTimeMs: Int64? = nil) {
         let mode = source.mode()
         let sourceName = source == .mic ? "mic" : "mouse"
-        let now = Date()
-        let elapsedMs = now.timeIntervalSince(lastPressTimestamp) * 1000.0
-        if elapsedMs < debounceMs {
-            log("EVENT: Press ignored by debounce (source=\(sourceName), elapsed=\(Int(elapsedMs))ms < \(Int(debounceMs))ms)")
+        guard !isInteractionBlocked else {
+            log("EVENT: Press ignored while inactive/paused/menu/locked (source=\(sourceName))")
             return
         }
-        lastPressTimestamp = now
+        let nowMs = monotonicTimeMs()
+        let pressMs: Int64
+        if let eventTimeMs = eventTimeMs {
+            if abs(nowMs - eventTimeMs) > 500 {
+                log("EVENT: Stale press timestamp ignored (source=\(sourceName), drift=\(nowMs - eventTimeMs)ms)")
+                return
+            }
+            pressMs = eventTimeMs
+        } else {
+            pressMs = nowMs
+        }
+        let elapsedMs = pressMs - lastPressMonotonicMs
+        if elapsedMs < 0 || elapsedMs < debounceMs {
+            log("EVENT: Press ignored by monotonic debounce (source=\(sourceName), elapsed=\(elapsedMs)ms < \(debounceMs)ms)")
+            return
+        }
+        lastPressMonotonicMs = pressMs
+        let now = Date()
+
+        if isSecureInputActive() {
+            recordSecureInputBlock()
+            cancelPendingAutoSend(reason: "secure event input active")
+            if isDictating {
+                resetDictationState(reason: "secure event input active")
+            }
+            log("EVENT: Press blocked while Secure Event Input is active (source=\(sourceName))")
+            return
+        }
 
         if isDictating,
            startedByKeyboard,
@@ -986,6 +1792,14 @@ private final class HotkeyController {
                 micMonitor.ensureMicAirDefaultInputIfEnabled()
             }
             let trigger = effectiveTrigger
+            if trigger.chordShortcut != nil {
+                let heldMods = CGEventSource.flagsState(.combinedSessionState)
+                    .intersection(CustomShortcut.allowedModifierMask.union(.maskSecondaryFn))
+                if !heldMods.isEmpty {
+                    log("EVENT: Start ignored because physical modifiers are held for chord trigger \(trigger.rawValue)")
+                    return
+                }
+            }
             activeTrigger = trigger
             isDictating = true
             speechStartTime = now
@@ -1090,6 +1904,13 @@ private final class HotkeyController {
                 self.clipboardOnlyTimer = nil
                 return
             }
+            if isSecureInputActive() {
+                self.clipboardOnlyTimer?.cancel()
+                self.clipboardOnlyTimer = nil
+                self.recordSecureInputBlock()
+                log("EVENT: Secure Event Input active during clipboard fallback -> cancel paste")
+                return
+            }
             if stopSnapshot.appPID != 0,
                NSWorkspace.shared.frontmostApplication?.processIdentifier != stopSnapshot.appPID {
                 self.clipboardOnlyTimer?.cancel()
@@ -1133,6 +1954,7 @@ private final class HotkeyController {
         startPasteboardChangeCount: Int
     ) {
         let watcherGeneration = sendGeneration
+        let initialPointerStamp = currentEventCounters(userPointerEventTypes)
         guard let initialStopSnap = stopSnapshot else {
             let dynamicFallbackMs: Int
             if speechSec < 3.0 {
@@ -1145,6 +1967,30 @@ private final class HotkeyController {
             let item = DispatchWorkItem { [weak self] in
                 guard let self = self, self.sendGeneration == watcherGeneration else { return }
                 self.fallbackWorkItem = nil
+                if self.isInteractionBlocked {
+                    log("EVENT: Interaction blocked during fallback -> cancel auto-send")
+                    return
+                }
+                if isSecureInputActive() {
+                    self.recordSecureInputBlock()
+                    log("EVENT: Secure Event Input active during fallback -> cancel auto-send")
+                    return
+                }
+                if currentEventCounters(userPointerEventTypes) != initialPointerStamp {
+                    self.userActivityCancelCount += 1
+                    log("EVENT: User pointer/scroll activity during fallback -> cancel auto-send")
+                    return
+                }
+                let synth = syntheticEventWindowState()
+                if !synth.active, synth.lastEndMs > 0 {
+                    let elapsedSinceSynthSec = Double(monotonicTimeMs() - synth.lastEndMs) / 1000.0
+                    let keyAgeSec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
+                    if elapsedSinceSynthSec > 0.25 && keyAgeSec < elapsedSinceSynthSec - 0.15 {
+                        self.userActivityCancelCount += 1
+                        log("EVENT: User keyboard activity during fallback -> cancel auto-send")
+                        return
+                    }
+                }
                 if stopFrontAppPID != 0,
                    NSWorkspace.shared.frontmostApplication?.processIdentifier != stopFrontAppPID {
                     log("EVENT: Frontmost app changed during fallback -> cancel auto-send")
@@ -1197,6 +2043,7 @@ private final class HotkeyController {
         var didApplyClipboardFallback = false
         var clipboardFallbackAtMs: Int = 0
         var focusUnavailableTicks = 0
+        var activityGuard = UserActivityGuard(pointerStamp: initialPointerStamp)
 
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
         timer.schedule(deadline: .now() + .milliseconds(50), repeating: .milliseconds(50))
@@ -1204,6 +2051,29 @@ private final class HotkeyController {
             guard let self = self, self.sendGeneration == watcherGeneration else { return }
             let tickNow = Date()
             let elapsedSinceStopMs = Int(tickNow.timeIntervalSince(stopTime) * 1000.0)
+
+            if self.isInteractionBlocked {
+                self.cancelPendingAutoSend(reason: "interaction blocked while waiting")
+                return
+            }
+            if isSecureInputActive() {
+                self.recordSecureInputBlock()
+                self.cancelPendingAutoSend(reason: "secure event input active while waiting")
+                log("EVENT: Secure Event Input active while waiting -> cancel auto-send")
+                return
+            }
+            let synth = syntheticEventWindowState()
+            if let intervention = activityGuard.detectIntervention(
+                pointerStamp: currentEventCounters(userPointerEventTypes),
+                keyboardStamp: currentEventCounters(userKeyboardEventTypes),
+                syntheticActive: synth.active,
+                syntheticVersion: synth.version
+            ) {
+                self.userActivityCancelCount += 1
+                self.cancelPendingAutoSend(reason: "user \(intervention) while waiting")
+                log("EVENT: User \(intervention) detected while waiting -> cancel auto-send")
+                return
+            }
 
             if initialStopSnap.appPID != 0,
                NSWorkspace.shared.frontmostApplication?.processIdentifier != initialStopSnap.appPID {
@@ -1319,6 +2189,7 @@ private var mouseButton: Int = {
     }
     return normalized
 }()
+private var mouseMultiTapEnabled: Bool = UserDefaults.standard.bool(forKey: mouseMultiTapDefaultsKey)
 private var mouseTap: CFMachPort?
 private var mouseTapSource: CFRunLoopSource?
 private var capturedButton: Int?
@@ -1333,7 +2204,7 @@ private func configureMouseTap() {
         mouseTap = nil
         capturedButton = nil
     }
-    guard [3, 4].contains(mouseButton), AXIsProcessTrusted() else { return }
+    guard !controller.isPaused, [3, 4].contains(mouseButton), AXIsProcessTrusted() else { return }
     let mask = [CGEventType.otherMouseDown, .otherMouseUp, .otherMouseDragged]
         .reduce(CGEventMask(0)) { $0 | (1 << $1.rawValue) }
     guard let tap = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap,
@@ -1345,16 +2216,29 @@ private func configureMouseTap() {
             }
             let number = Int(event.getIntegerValueField(.mouseEventButtonNumber))
             guard number == mouseButton else { return Unmanaged.passUnretained(event) }
+            let rawTs = event.timestamp
+            let eventTimeMs = rawTs != 0 ? Int64(rawTs / 1_000_000) : monotonicTimeMs()
             if type == .otherMouseDown {
                 capturedButton = number
                 DispatchQueue.main.async {
-                    log("MOUSE: button \(number) pressed")
-                    controller.handleVoicePress(from: .mouse)
+                    if mouseMultiTapEnabled {
+                        controller.handleMouseMultiTapEdge(pressed: true, at: eventTimeMs)
+                    } else {
+                        log("MOUSE: button \(number) pressed")
+                        controller.handleVoicePress(from: .mouse, eventTimeMs: eventTimeMs)
+                    }
                 }
                 return nil
             }
             guard capturedButton == number else { return Unmanaged.passUnretained(event) }
-            if type == .otherMouseUp { capturedButton = nil }
+            if type == .otherMouseUp {
+                capturedButton = nil
+                if mouseMultiTapEnabled {
+                    DispatchQueue.main.async {
+                        controller.handleMouseMultiTapEdge(pressed: false, at: eventTimeMs)
+                    }
+                }
+            }
             return nil
         }, userInfo: nil) else {
         log("MOUSE: failed to install event tap")
@@ -1366,7 +2250,7 @@ private func configureMouseTap() {
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
     }
     CGEvent.tapEnable(tap: tap, enable: true)
-    log("MOUSE: listening for button \(mouseButton)")
+    log("MOUSE: listening for button \(mouseButton) (multi-tap=\(mouseMultiTapEnabled ? "on" : "off"))")
 }
 
 private let significantModifierFlags: CGEventFlags = [
@@ -1399,7 +2283,7 @@ private func configureKeyboardTap() {
     resetPendingKeyboardTrigger()
 
     let canListen = AXIsProcessTrusted() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
-    guard canListen else { return }
+    guard !controller.isPaused, canListen else { return }
 
     let mask = [
         CGEventType.flagsChanged,
@@ -1442,13 +2326,11 @@ private func configureKeyboardTap() {
                 }
                 let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
                 let watchedTrigger = controller.cachedKeyboardTrigger
-                if !watchedTrigger.isModifierKey && watchedTrigger.matchesPhysicalKeyCode(keyCode) {
-                    let activeMods = event.flags.intersection(significantModifierFlags)
-                    if activeMods.subtracting(.maskSecondaryFn).isEmpty {
-                        let pressedAt = Date()
-                        DispatchQueue.main.async {
-                            controller.handleKeyboardTriggerTap(watchedTrigger, pressedAt: pressedAt)
-                        }
+                let activeMods = event.flags.intersection(significantModifierFlags)
+                if watchedTrigger.matchesPhysicalKeyDown(keyCode, activeMods: activeMods) {
+                    let pressedAt = Date()
+                    DispatchQueue.main.async {
+                        controller.handleKeyboardTriggerTap(watchedTrigger, pressedAt: pressedAt)
                     }
                 }
             case .flagsChanged:
@@ -1542,13 +2424,15 @@ private let onDeviceRemoved: IOHIDDeviceCallback = { _, _, _, device in
 }
 
 private let onInputValue: IOHIDValueCallback = { _, _, _, value in
+    guard !controller.isPaused else { return }
     let element = IOHIDValueGetElement(value)
     let usagePage = IOHIDElementGetUsagePage(element)
     let usage = IOHIDElementGetUsage(element)
     let intValue = IOHIDValueGetIntegerValue(value)
 
     if usagePage == usagePageConsumer && usage == usageVolumeIncrement && intValue == 1 {
-        controller.handleVoicePress(from: .mic)
+        let eventTimeMs = hostTimeToMonotonicMs(IOHIDValueGetTimeStamp(value))
+        controller.handleVoicePress(from: .mic, eventTimeMs: eventTimeMs)
     }
 }
 
@@ -1633,61 +2517,108 @@ private func startAccessibilityMonitorIfNeeded() {
     timer.resume()
 }
 
-private func setupHIDManager() {
-    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
-    hidManager = manager
-    let matching: [String: Any] = [
-        kIOHIDVendorIDKey as String: targetVendorID,
-        kIOHIDProductIDKey as String: targetProductID
-    ]
-    IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
-    IOHIDManagerRegisterDeviceMatchingCallback(manager, onDeviceMatched, nil)
-    IOHIDManagerRegisterDeviceRemovalCallback(manager, onDeviceRemoved, nil)
-    IOHIDManagerRegisterInputValueCallback(manager, onInputValue, nil)
-    IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+private func openHIDManagerForCurrentPauseState() {
+    guard let manager = hidManager else { return }
+    hidRetryTimer?.cancel()
+    hidRetryTimer = nil
+
+    if controller.isPaused {
+        controller.isHIDSeized = false
+        let observeRet = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+        if observeRet == kIOReturnSuccess {
+            syncMatchedHIDDevices(from: manager)
+            log("HID PAUSED: Opened in non-exclusive observe mode (kIOHIDOptionsTypeNone)")
+        } else {
+            let hexCode = String(format: "0x%08x", UInt32(bitPattern: observeRet))
+            log("HID PAUSED OPEN ERROR: IOReturn=\(observeRet) (\(hexCode))")
+        }
+        return
+    }
 
     let seizeRet = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
     if seizeRet == kIOReturnSuccess {
         controller.isHIDSeized = true
-        hidRetryTimer?.cancel()
-        hidRetryTimer = nil
-        log("HID OPEN: kIOReturnSuccess (exclusive seize mode active - volume increment intercepted)")
+        syncMatchedHIDDevices(from: manager)
+        log("HID OPEN: kIOReturnSuccess (exclusive seize mode active - Consumer Control intercepted)")
     } else {
         controller.isHIDSeized = false
         let hexCode = String(format: "0x%08x", UInt32(bitPattern: seizeRet))
         log("HID OPEN ERROR: Seize failed with IOReturn=\(seizeRet) (\(hexCode)). 请在「系统设置 → 隐私与安全性 → 输入监控」中允许 MicAirHotkey（如果未拦截成功，按键仍会触发系统音量+）。")
         let fallbackRet = IOHIDManagerOpen(manager, IOOptionBits(kIOHIDOptionsTypeNone))
         if fallbackRet == kIOReturnSuccess {
+            syncMatchedHIDDevices(from: manager)
             log("HID OPEN FALLBACK: Opened in non-exclusive observe mode (kIOHIDOptionsTypeNone)")
         } else {
             let fallbackHex = String(format: "0x%08x", UInt32(bitPattern: fallbackRet))
             log("HID OPEN FALLBACK ERROR: IOReturn=\(fallbackRet) (\(fallbackHex))")
         }
 
-        if hidRetryTimer == nil {
-            let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
-            timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3))
-            timer.setEventHandler {
-                guard let currentManager = hidManager else { return }
-                guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else { return }
-                IOHIDManagerClose(currentManager, IOOptionBits(kIOHIDOptionsTypeNone))
-                let retryRet = IOHIDManagerOpen(currentManager, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
-                if retryRet == kIOReturnSuccess {
-                    controller.isHIDSeized = true
-                    hidRetryTimer?.cancel()
-                    hidRetryTimer = nil
-                    log("HID SEIZE RECOVERED: kIOReturnSuccess (exclusive seize mode active)")
-                    if keyboardTap == nil {
-                        configureKeyboardTap()
-                    }
-                } else {
-                    _ = IOHIDManagerOpen(currentManager, IOOptionBits(kIOHIDOptionsTypeNone))
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .seconds(3), repeating: .seconds(3))
+        timer.setEventHandler {
+            guard !controller.isPaused, let currentManager = hidManager else { return }
+            guard IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted else { return }
+            IOHIDManagerClose(currentManager, IOOptionBits(kIOHIDOptionsTypeNone))
+            let retryRet = IOHIDManagerOpen(currentManager, IOOptionBits(kIOHIDOptionsTypeSeizeDevice))
+            if retryRet == kIOReturnSuccess {
+                controller.isHIDSeized = true
+                hidRetryTimer?.cancel()
+                hidRetryTimer = nil
+                log("HID SEIZE RECOVERED: kIOReturnSuccess (exclusive seize mode active)")
+                if keyboardTap == nil {
+                    configureKeyboardTap()
                 }
+            } else {
+                _ = IOHIDManagerOpen(currentManager, IOOptionBits(kIOHIDOptionsTypeNone))
             }
-            hidRetryTimer = timer
-            timer.resume()
         }
+        hidRetryTimer = timer
+        timer.resume()
     }
+}
+
+private func syncMatchedHIDDevices(from manager: IOHIDManager) {
+    if let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> {
+        matchedHIDDevices = Set(devices.map { hidDeviceToken($0) })
+        if let first = devices.first {
+            controller.connectedDeviceName = deviceName(first)
+        }
+        controller.isDeviceConnected = !matchedHIDDevices.isEmpty
+    } else {
+        matchedHIDDevices.removeAll()
+        controller.isDeviceConnected = false
+    }
+}
+
+private func applyHIDPauseState() {
+    guard let manager = hidManager else { return }
+    IOHIDManagerClose(manager, IOOptionBits(kIOHIDOptionsTypeNone))
+    openHIDManagerForCurrentPauseState()
+}
+
+private func setupHIDManager() {
+    let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
+    hidManager = manager
+    let matching: [String: Any] = [
+        kIOHIDVendorIDKey as String: targetVendorID,
+        kIOHIDProductIDKey as String: targetProductID,
+        kIOHIDPrimaryUsagePageKey as String: usagePageConsumer,
+        kIOHIDPrimaryUsageKey as String: usageConsumerControl,
+        kIOHIDTransportKey as String: "USB"
+    ]
+    IOHIDManagerSetDeviceMatching(manager, matching as CFDictionary)
+    IOHIDManagerSetInputValueMatchingMultiple(manager, [
+        [
+            kIOHIDElementUsagePageKey as String: usagePageConsumer,
+            kIOHIDElementUsageKey as String: usageVolumeIncrement
+        ]
+    ] as CFArray)
+    IOHIDManagerRegisterDeviceMatchingCallback(manager, onDeviceMatched, nil)
+    IOHIDManagerRegisterDeviceRemovalCallback(manager, onDeviceRemoved, nil)
+    IOHIDManagerRegisterInputValueCallback(manager, onInputValue, nil)
+    IOHIDManagerScheduleWithRunLoop(manager, CFRunLoopGetMain(), CFRunLoopMode.defaultMode.rawValue)
+
+    openHIDManagerForCurrentPauseState()
 }
 
 private func allAudioDevices() -> [AudioDeviceID] {
@@ -1826,6 +2757,7 @@ private final class CoreAudioMicMonitor {
     private var watchedDevices: [AudioDeviceID] = []
     private var deviceRunningBlock: AudioObjectPropertyListenerBlock?
     private var systemChangeBlock: AudioObjectPropertyListenerBlock?
+    private var serviceRestartBlock: AudioObjectPropertyListenerBlock?
     private var previousNonMicAirInputUID: String?
     private var wasMicAirAudioPresent: Bool = false
     private var didSwitchDefaultInput: Bool = false
@@ -1848,10 +2780,20 @@ private final class CoreAudioMicMonitor {
     }
 
     func start() {
+        removeSystemListeners()
+
         let block: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.rebindDeviceListeners()
         }
         systemChangeBlock = block
+
+        let restartBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+            guard let self = self else { return }
+            log("AUDIO: coreaudiod restarted -> rebinding CoreAudio listeners")
+            controller.recordCoreAudioRestart()
+            self.start()
+        }
+        serviceRestartBlock = restartBlock
 
         var devicesAddr = AudioObjectPropertyAddress(
             mSelector: kAudioHardwarePropertyDevices,
@@ -1877,7 +2819,61 @@ private final class CoreAudioMicMonitor {
             block
         )
 
+        var restartAddr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyServiceRestarted,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        AudioObjectAddPropertyListenerBlock(
+            AudioObjectID(kAudioObjectSystemObject),
+            &restartAddr,
+            DispatchQueue.main,
+            restartBlock
+        )
+
         rebindDeviceListeners()
+    }
+
+    private func removeSystemListeners() {
+        if let block = systemChangeBlock {
+            var devicesAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDevices,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &devicesAddr,
+                DispatchQueue.main,
+                block
+            )
+            var defaultInputAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyDefaultInputDevice,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &defaultInputAddr,
+                DispatchQueue.main,
+                block
+            )
+            systemChangeBlock = nil
+        }
+        if let restartBlock = serviceRestartBlock {
+            var restartAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyServiceRestarted,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &restartAddr,
+                DispatchQueue.main,
+                restartBlock
+            )
+            serviceRestartBlock = nil
+        }
     }
 
     private func rebindDeviceListeners() {
@@ -2043,13 +3039,187 @@ private final class CoreAudioMicMonitor {
 
 private let micMonitor = CoreAudioMicMonitor()
 
+private final class ShortcutRecorderPanel: NSObject, NSWindowDelegate {
+    private var panel: NSPanel?
+    private var keyMonitor: Any?
+    private var candidateModifierKeyCode: CGKeyCode?
+    private var shortcutLabel: NSTextField?
+    private var statusLabel: NSTextField?
+    private var onCommit: ((CustomShortcut) -> Void)?
+    private var onClose: (() -> Void)?
+
+    func show(
+        current: CustomShortcut,
+        onCommit: @escaping (CustomShortcut) -> Void,
+        onClose: @escaping () -> Void
+    ) {
+        dismiss()
+        self.onCommit = onCommit
+        self.onClose = onClose
+
+        let window = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 380, height: 196),
+            styleMask: [.titled, .closable, .utilityWindow],
+            backing: .buffered,
+            defer: false
+        )
+        window.title = "设置自定义语音快捷键"
+        window.isReleasedWhenClosed = false
+        window.level = .floating
+        window.delegate = self
+
+        let content = NSView(frame: window.contentRect(forFrameRect: window.frame))
+        window.contentView = content
+
+        let guide = NSTextField(wrappingLabelWithString: "请直接按下要绑定的快捷键组合（例如 Codex / ChatGPT 全局听写 ⌃⌥D），或单击某个修饰键（如 右 ⌥ / Fn）。按 Esc 取消。")
+        guide.frame = NSRect(x: 20, y: 126, width: 340, height: 50)
+        guide.font = NSFont.systemFont(ofSize: 12.5)
+        guide.textColor = .secondaryLabelColor
+        content.addSubview(guide)
+
+        let badge = NSTextField(labelWithString: "当前：\(current.displayString)（等待按键…）")
+        badge.frame = NSRect(x: 20, y: 86, width: 340, height: 28)
+        badge.alignment = .center
+        badge.font = NSFont.monospacedSystemFont(ofSize: 16, weight: .semibold)
+        badge.isBezeled = true
+        badge.bezelStyle = .roundedBezel
+        badge.drawsBackground = true
+        badge.backgroundColor = .textBackgroundColor
+        badge.isEditable = false
+        badge.isSelectable = false
+        content.addSubview(badge)
+        self.shortcutLabel = badge
+
+        let feedback = NSTextField(labelWithString: "")
+        feedback.frame = NSRect(x: 20, y: 58, width: 340, height: 20)
+        feedback.alignment = .center
+        feedback.font = NSFont.systemFont(ofSize: 11.5)
+        feedback.textColor = .systemOrange
+        content.addSubview(feedback)
+        self.statusLabel = feedback
+
+        let codexButton = NSButton(title: "设为 Codex 默认 (⌃⌥D)", target: self, action: #selector(useCodexPreset))
+        codexButton.bezelStyle = .rounded
+        codexButton.frame = NSRect(x: 20, y: 16, width: 178, height: 28)
+        content.addSubview(codexButton)
+
+        let cancelButton = NSButton(title: "取消", target: self, action: #selector(cancelTapped))
+        cancelButton.bezelStyle = .rounded
+        cancelButton.frame = NSRect(x: 280, y: 16, width: 80, height: 28)
+        content.addSubview(cancelButton)
+
+        self.panel = window
+        controller.isRecordingShortcut = true
+        installMonitor()
+
+        NSApp.activate(ignoringOtherApps: true)
+        window.center()
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func installMonitor() {
+        removeMonitor()
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged]) { [weak self] event in
+            guard let self = self, let panel = self.panel, panel.isKeyWindow else { return event }
+            let flags = CGEventFlags(rawValue: UInt64(event.modifierFlags.rawValue))
+            let cleanMods = flags.intersection(CustomShortcut.allowedModifierMask)
+
+            if event.type == .keyDown {
+                self.candidateModifierKeyCode = nil
+                guard !event.isARepeat else { return nil }
+                if event.keyCode == 53 && cleanMods.isEmpty {
+                    self.dismiss()
+                    return nil
+                }
+                let candidate = CustomShortcut(keyCode: event.keyCode, modifiers: cleanMods)
+                guard candidate.isValid else {
+                    self.statusLabel?.stringValue = "请配合 ⌃ / ⌥ / ⇧ / ⌘ 修饰键，或使用 F 功能键 / 单修饰键"
+                    NSSound.beep()
+                    return nil
+                }
+                self.commit(candidate)
+                return nil
+            }
+
+            if event.type == .flagsChanged,
+               let standaloneFlag = CustomShortcut.standaloneLogicalFlag(for: event.keyCode) {
+                let allMods = flags.intersection(CustomShortcut.allowedModifierMask.union(.maskSecondaryFn))
+                if allMods.contains(standaloneFlag) {
+                    self.candidateModifierKeyCode = (allMods == standaloneFlag) ? event.keyCode : nil
+                } else if self.candidateModifierKeyCode == event.keyCode {
+                    self.candidateModifierKeyCode = nil
+                    let candidate = CustomShortcut(keyCode: event.keyCode)
+                    if candidate.isValid {
+                        self.commit(candidate)
+                    }
+                }
+                return nil
+            }
+            return event
+        }
+    }
+
+    private func removeMonitor() {
+        if let monitor = keyMonitor {
+            NSEvent.removeMonitor(monitor)
+            keyMonitor = nil
+        }
+        candidateModifierKeyCode = nil
+    }
+
+    private func commit(_ shortcut: CustomShortcut) {
+        let handler = onCommit
+        dismiss()
+        handler?(shortcut)
+    }
+
+    @objc private func useCodexPreset() {
+        commit(.codexDefault)
+    }
+
+    @objc private func cancelTapped() {
+        dismiss()
+    }
+
+    func dismiss() {
+        removeMonitor()
+        let closingPanel = panel
+        panel = nil
+        shortcutLabel = nil
+        statusLabel = nil
+        let closeHandler = onClose
+        onCommit = nil
+        onClose = nil
+        closingPanel?.delegate = nil
+        closingPanel?.close()
+        if controller.isRecordingShortcut {
+            controller.isRecordingShortcut = false
+        }
+        closeHandler?()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        dismiss()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        dismiss()
+    }
+}
+
 private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var statusItem: NSStatusItem!
     private let menu = NSMenu()
-    private var inputSourceObserver: NSObjectProtocol?
-    private var sleepObserver: NSObjectProtocol?
+    private let shortcutRecorder = ShortcutRecorderPanel()
+    private var distributedObservers: [NSObjectProtocol] = []
+    private var workspaceObservers: [NSObjectProtocol] = []
 
     func applicationWillTerminate(_ notification: Notification) {
+        shortcutRecorder.dismiss()
+        distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
+        distributedObservers.removeAll()
+        workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
+        workspaceObservers.removeAll()
         micMonitor.restorePreviousDefaultInputIfNeeded()
         permissionTimer?.cancel()
         hidRetryTimer?.cancel()
@@ -2063,13 +3233,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         controller.onStateChanged = { [weak self] in
             self?.updateStatusButton()
         }
+        controller.applyPauseState = {
+            applyHIDPauseState()
+            configureMouseTap()
+            configureKeyboardTap()
+        }
 
         PressSource.migrateModes()
         syncLaunchAtLoginPathIfNeeded()
         controller.refreshDetectedInputMethod(logAlways: true)
 
         let notifyName = Notification.Name(rawValue: kTISNotifySelectedKeyboardInputSourceChanged as String)
-        inputSourceObserver = DistributedNotificationCenter.default().addObserver(
+        let tisObserver = DistributedNotificationCenter.default().addObserver(
             forName: notifyName,
             object: nil,
             queue: nil
@@ -2078,8 +3253,26 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 controller.refreshDetectedInputMethod()
             }
         }
+        distributedObservers.append(tisObserver)
 
-        sleepObserver = NSWorkspace.shared.notificationCenter.addObserver(
+        let lockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            controller.isScreenLocked = true
+        }
+        let unlockObserver = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { _ in
+            controller.isScreenLocked = false
+        }
+        distributedObservers.append(contentsOf: [lockObserver, unlockObserver])
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let sleepObserver = wsCenter.addObserver(
             forName: NSWorkspace.willSleepNotification,
             object: nil,
             queue: .main
@@ -2087,9 +3280,44 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             if controller.isDictating || controller.hasPendingAutoSend {
                 controller.resetDictationState(reason: "system sleep")
             }
+            controller.cancelPendingMouseMultiTap(reason: "system sleep")
         }
+        let screenSleepObserver = wsCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            if controller.isDictating || controller.hasPendingAutoSend {
+                controller.resetDictationState(reason: "screen sleep")
+            }
+            controller.cancelPendingMouseMultiTap(reason: "screen sleep")
+        }
+        let sessionResignObserver = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            controller.isSessionInactive = true
+        }
+        let sessionActiveObserver = wsCenter.addObserver(
+            forName: NSWorkspace.sessionDidBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            controller.isSessionInactive = false
+        }
+        let appActivateObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didActivateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            controller.cancelPendingMouseMultiTap(reason: "frontmost app switched")
+        }
+        workspaceObservers.append(contentsOf: [
+            sleepObserver, screenSleepObserver, sessionResignObserver, sessionActiveObserver, appActivateObserver
+        ])
 
-        log("STARTING MicAirHotkey v4 (mic: \(PressSource.mic.mode().rawValue), mouse: \(PressSource.mouse.mode().rawValue), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
+        log("STARTING MicAirHotkey v5 (paused: \(controller.isPaused), mic: \(PressSource.mic.mode().rawValue), mouse: \(PressSource.mouse.mode().rawValue), multi-tap: \(mouseMultiTapEnabled), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), custom: \(controller.customShortcut.displayString), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
         startAccessibilityMonitorIfNeeded()
         configureMouseTap()
         configureKeyboardTap()
@@ -2106,7 +3334,11 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let tooltip: String
         let activeName = controller.effectiveTrigger.displayName
 
-        if !controller.isDeviceConnected {
+        if controller.isPaused {
+            symbolName = "mic.badge.xmark"
+            fallbackText = "Mic⏸"
+            tooltip = "MicAirHotkey - 已暂停监听（点击菜单恢复）"
+        } else if !controller.isDeviceConnected {
             symbolName = "mic.slash"
             fallbackText = "Mic✕"
             tooltip = "MicAirHotkey - 未连接 \(controller.connectedDeviceName)（当前匹配：\(activeName)）"
@@ -2126,7 +3358,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         }
 
         let symbolConfig = NSImage.SymbolConfiguration(pointSize: 15, weight: .medium)
-        if let baseImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MicAirHotkey"),
+        let resolvedImage = NSImage(systemSymbolName: symbolName, accessibilityDescription: "MicAirHotkey")
+            ?? (controller.isPaused ? NSImage(systemSymbolName: "pause.circle", accessibilityDescription: "MicAirHotkey") : nil)
+        if let baseImage = resolvedImage,
            let image = baseImage.withSymbolConfiguration(symbolConfig) {
             image.isTemplate = true
             button.image = image
@@ -2140,7 +3374,12 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        controller.isMenuOpen = true
         rebuildMenu()
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        controller.isMenuOpen = false
     }
 
     private func rebuildMenu() {
@@ -2154,7 +3393,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         menu.addItem(deviceItem)
 
         let stateText: String
-        if controller.isDictating {
+        if controller.isPaused {
+            stateText = "状态：已暂停监听"
+        } else if controller.isDictating {
             stateText = "状态：录音中..."
         } else if controller.isMicAudioActive {
             stateText = "状态：麦克风使用中..."
@@ -2174,11 +3415,18 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             menu.addItem(permItem)
         }
 
-        if !controller.isHIDSeized {
+        if !controller.isPaused && !controller.isHIDSeized {
             let hidPermItem = NSMenuItem(title: "⚠️ 开启输入监控权限（防止按键调大音量）...", action: #selector(openInputMonitoringSettings), keyEquivalent: "")
             hidPermItem.target = self
             menu.addItem(hidPermItem)
         }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let pauseItem = NSMenuItem(title: "暂停监听", action: #selector(togglePause), keyEquivalent: "")
+        pauseItem.target = self
+        pauseItem.state = controller.isPaused ? .on : .off
+        menu.addItem(pauseItem)
 
         menu.addItem(NSMenuItem.separator())
 
@@ -2233,6 +3481,23 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         appleDictationItem.state = controller.triggerSelection == .appleDictation ? .on : .off
         menu.addItem(appleDictationItem)
 
+        let customTriggerItem = NSMenuItem(
+            title: "固定：自定义快捷键 (\(controller.customShortcut.displayString))",
+            action: #selector(selectCustomTrigger),
+            keyEquivalent: ""
+        )
+        customTriggerItem.target = self
+        customTriggerItem.state = controller.triggerSelection == .custom ? .on : .off
+        menu.addItem(customTriggerItem)
+
+        let recordCustomItem = NSMenuItem(
+            title: "设置自定义快捷键...",
+            action: #selector(openCustomShortcutRecorder),
+            keyEquivalent: ""
+        )
+        recordCustomItem.target = self
+        menu.addItem(recordCustomItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let mouseItem = NSMenuItem(title: "鼠标按键绑定", action: nil, keyEquivalent: "")
@@ -2244,7 +3509,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             item.tag = number
             item.state = mouseButton == number ? .on : .off
         }
-        if mouseButton != 0 && mouseTap == nil {
+        choices.addItem(NSMenuItem.separator())
+        let multiTapItem = choices.addItem(
+            withTitle: "启用多击手势（双击发送 / 三击撤销 ⌘Z）",
+            action: #selector(toggleMouseMultiTap),
+            keyEquivalent: ""
+        )
+        multiTapItem.target = self
+        multiTapItem.state = mouseMultiTapEnabled ? .on : .off
+        multiTapItem.isEnabled = mouseButton != 0
+        if !controller.isPaused && mouseButton != 0 && mouseTap == nil {
             mouseItem.title += "（未监听，重选可重试）"
         }
         mouseItem.submenu = choices
@@ -2268,11 +3542,19 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         logItem.target = self
         menu.addItem(logItem)
 
+        let diagItem = NSMenuItem(title: "复制诊断摘要", action: #selector(copyDiagnosticSummary), keyEquivalent: "")
+        diagItem.target = self
+        menu.addItem(diagItem)
+
         menu.addItem(NSMenuItem.separator())
 
         let quitItem = NSMenuItem(title: "退出 MicAirHotkey", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    @objc private func togglePause() {
+        controller.isPaused.toggle()
     }
 
     @objc private func selectMode(_ sender: NSMenuItem) {
@@ -2307,9 +3589,33 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         controller.triggerSelection = .appleDictation
     }
 
+    @objc private func selectCustomTrigger() {
+        controller.triggerSelection = .custom
+    }
+
+    @objc private func openCustomShortcutRecorder() {
+        shortcutRecorder.show(
+            current: controller.customShortcut,
+            onCommit: { shortcut in
+                controller.customShortcut = shortcut
+                controller.triggerSelection = .custom
+            },
+            onClose: {}
+        )
+    }
+
     @objc private func selectMouseButton(_ sender: NSMenuItem) {
         mouseButton = normalizedMouseButton(sender.tag)
         UserDefaults.standard.set(mouseButton, forKey: mouseButtonKey)
+        controller.cancelPendingMouseMultiTap(reason: "mouse button changed")
+        configureMouseTap()
+    }
+
+    @objc private func toggleMouseMultiTap() {
+        mouseMultiTapEnabled.toggle()
+        UserDefaults.standard.set(mouseMultiTapEnabled, forKey: mouseMultiTapDefaultsKey)
+        controller.cancelPendingMouseMultiTap(reason: "mouse multi-tap toggled")
+        log("CONFIG: Mouse multi-tap \(mouseMultiTapEnabled ? "enabled" : "disabled")")
         configureMouseTap()
     }
 
@@ -2319,6 +3625,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     @objc private func resetStateAction() {
         controller.resetDictationState()
+        controller.cancelPendingMouseMultiTap(reason: "manual reset")
     }
 
     @objc private func toggleLaunchAtLogin() {
@@ -2329,6 +3636,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         NSWorkspace.shared.open(URL(fileURLWithPath: logFilePath))
     }
 
+    @objc private func copyDiagnosticSummary() {
+        let summary = controller.diagnosticSummary()
+        let pb = NSPasteboard.general
+        pb.prepareForNewContents(with: .currentHostOnly)
+        pb.setString(summary, forType: .string)
+        log("DIAGNOSTIC: Summary copied to local pasteboard")
+    }
+
     @objc private func openAccessibilitySettings() {
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
@@ -2336,7 +3651,9 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     }
 
     @objc private func openInputMonitoringSettings() {
-        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
+        if IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeUnknown {
+            _ = IOHIDRequestAccess(kIOHIDRequestTypeListenEvent)
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent") {
             NSWorkspace.shared.open(url)
         }
     }
@@ -2409,6 +3726,86 @@ private func runSelfTest() -> Bool {
     check(HotkeyMode(rawValue: "auto-send") == .toggleAndSend, "auto-send mode parsing")
     check(HotkeyMode(rawValue: "toggle-only") == .toggleOnly, "toggle-only mode parsing")
 
+    // CustomShortcut validation & balanced chord synthesis
+    let codexShortcut = CustomShortcut.codexDefault
+    check(codexShortcut.isValid, "Codex default Ctrl+Opt+D is valid")
+    check(!codexShortcut.isStandaloneModifier, "Ctrl+Opt+D is not standalone modifier")
+    check(codexShortcut.displayString == "⌃⌥D", "Ctrl+Opt+D display formatting")
+    let codexSteps = codexShortcut.chordSteps
+    check(codexSteps.count == 6, "Ctrl+Opt+D emits 6 balanced chord steps")
+    check(codexSteps.first?.isDown == true && codexSteps.first?.keyCode == 59, "chord starts with Control down")
+    check(codexSteps.last?.isDown == false && codexSteps.last?.keyCode == 59 && codexSteps.last?.flags.isEmpty == true, "chord ends with clean Control release")
+    check(!CustomShortcut(keyCode: 2).isValid, "bare letter D is rejected")
+    check(!CustomShortcut(keyCode: 49).isValid, "bare space is rejected")
+    check(!CustomShortcut(keyCode: 57).isValid, "Caps Lock is rejected")
+    check(CustomShortcut(keyCode: 61).isValid && CustomShortcut(keyCode: 61).isStandaloneModifier, "standalone Right Option is valid")
+    check(CustomShortcut(keyCode: 63).isValid && CustomShortcut(keyCode: 63).isStandaloneModifier, "standalone Fn is valid")
+    check(CustomShortcut(keyCode: 96).isValid, "bare F5 is valid")
+    check(CustomShortcut(keyCode: 176).isValid, "bare Dictation F5 (176) is valid")
+    check(VoiceTrigger.custom(codexShortcut).matchesPhysicalKeyDown(2, activeMods: [.maskControl, .maskAlternate]), "custom chord physical match")
+    check(!VoiceTrigger.custom(codexShortcut).matchesPhysicalKeyDown(2, activeMods: [.maskControl]), "custom chord rejects partial modifiers")
+
+    // UserActivityGuard: catches real pointer/keyboard without false-cancelling synthetic keys
+    var guardState = UserActivityGuard(pointerStamp: [1, 2, 3])
+    check(guardState.detectIntervention(pointerStamp: [1, 2, 3], keyboardStamp: [10, 20], syntheticActive: true, syntheticVersion: 1) == nil, "synthetic window ignores synthetic key changes")
+    check(guardState.detectIntervention(pointerStamp: [1, 2, 3], keyboardStamp: [12, 22], syntheticActive: false, syntheticVersion: 2) == nil, "first idle sample establishes keyboard baseline")
+    check(guardState.detectIntervention(pointerStamp: [1, 2, 3], keyboardStamp: [12, 22], syntheticActive: false, syntheticVersion: 2) == nil, "unchanged counters allow auto-send")
+    check(guardState.detectIntervention(pointerStamp: [1, 2, 3], keyboardStamp: [13, 22], syntheticActive: false, syntheticVersion: 2) == "keyboard activity", "real keyboard input cancels auto-send")
+    check(guardState.detectIntervention(pointerStamp: [1, 2, 4], keyboardStamp: [12, 22], syntheticActive: true, syntheticVersion: 3) == "pointer/scroll activity", "pointer/scroll cancels even during synthetic window")
+
+    // MultiTapRecognizer: 1/2/3 tap, 4th tap rejection, hold rejection, and quarantine after interrupt
+    var singleTap = MultiTapRecognizer(intervalMs: 320)
+    singleTap.update(pressed: true, at: 1000)
+    singleTap.update(pressed: false, at: 1080)
+    check(singleTap.resolve(at: 1320) == .single, "single tap resolves .single")
+
+    var doubleTap = MultiTapRecognizer(intervalMs: 320)
+    doubleTap.update(pressed: true, at: 1000)
+    doubleTap.update(pressed: false, at: 1060)
+    doubleTap.update(pressed: true, at: 1180)
+    doubleTap.update(pressed: false, at: 1240)
+    check(doubleTap.resolve(at: 1580) == .double, "double tap resolves .double")
+
+    var tripleTap = MultiTapRecognizer(intervalMs: 320)
+    tripleTap.update(pressed: true, at: 1000)
+    tripleTap.update(pressed: false, at: 1060)
+    tripleTap.update(pressed: true, at: 1180)
+    tripleTap.update(pressed: false, at: 1240)
+    tripleTap.update(pressed: true, at: 1360)
+    tripleTap.update(pressed: false, at: 1420)
+    check(tripleTap.resolve(at: 1680) == .triple, "triple tap resolves .triple")
+
+    var quadTap = MultiTapRecognizer(intervalMs: 320)
+    for idx in 0..<4 {
+        let t = Int64(1000 + idx * 140)
+        quadTap.update(pressed: true, at: t)
+        quadTap.update(pressed: false, at: t + 50)
+    }
+    check(quadTap.deadlineMs == nil && quadTap.isBlocked(at: 1600), "4th tap is rejected and quarantined")
+
+    var interruptedTriple = MultiTapRecognizer(intervalMs: 320)
+    interruptedTriple.update(pressed: true, at: 1000)
+    interruptedTriple.update(pressed: false, at: 1060)
+    interruptedTriple.interrupt(at: 1100)
+    interruptedTriple.update(pressed: true, at: 1180)
+    interruptedTriple.update(pressed: false, at: 1240)
+    interruptedTriple.update(pressed: true, at: 1360)
+    interruptedTriple.update(pressed: false, at: 1420)
+    check(interruptedTriple.deadlineMs == nil && interruptedTriple.resolve(at: 1800) == nil, "interrupted triple tail cannot become double-tap send")
+
+    var longHold = MultiTapRecognizer(intervalMs: 320)
+    longHold.update(pressed: true, at: 1000)
+    longHold.update(pressed: false, at: 1800)
+    check(longHold.deadlineMs == nil && longHold.isBlocked(at: 1900), "long hold >= 700ms is rejected")
+
+    // SingleInstanceLock smoke check in temp directory
+    let tempLockDir = NSTemporaryDirectory() + "mic-air-hotkey-selftest-\(getpid())"
+    defer { try? FileManager.default.removeItem(atPath: tempLockDir) }
+    let lockA = SingleInstanceLock()
+    let lockB = SingleInstanceLock()
+    check(lockA.acquire(directory: tempLockDir), "first SingleInstanceLock acquires")
+    check(!lockB.acquire(directory: tempLockDir), "second SingleInstanceLock is rejected while first holds flock")
+
     if failures.isEmpty {
         log("SELF-TEST: PASS (\(canPostSyntheticEvents() ? "event-post-access=granted" : "event-post-access=not-granted"))")
         return true
@@ -2423,6 +3820,7 @@ private func parseArgs() -> (
     timeoutSec: Int,
     testTrigger: VoiceTrigger?,
     testReturn: Bool,
+    testUndo: Bool,
     selfTest: Bool
 ) {
     var settleMs = 280
@@ -2430,6 +3828,7 @@ private func parseArgs() -> (
     var timeoutSec = 180
     var testTrigger: VoiceTrigger?
     var testReturn = false
+    var testUndo = false
     var selfTest = false
     let args = CommandLine.arguments
     var i = 1
@@ -2469,8 +3868,12 @@ private func parseArgs() -> (
             testTrigger = .chatterflyRightOption
         case "--test-dictation":
             testTrigger = .appleDictation
+        case "--test-custom":
+            testTrigger = .custom(controller.customShortcut)
         case "--test-return":
             testReturn = true
+        case "--test-undo":
+            testUndo = true
         case "--self-test":
             selfTest = true
         default:
@@ -2480,7 +3883,7 @@ private func parseArgs() -> (
         }
         i += 1
     }
-    return (settleMs, maxWaitMs, timeoutSec, testTrigger, testReturn, selfTest)
+    return (settleMs, maxWaitMs, timeoutSec, testTrigger, testReturn, testUndo, selfTest)
 }
 
 private let config = parseArgs()
@@ -2501,6 +3904,25 @@ if let trigger = config.testTrigger {
 if config.testReturn {
     log("TEST: Sending Return key")
     sendReturnKey(synchronous: true)
+    exit(0)
+}
+
+if config.testUndo {
+    log("TEST: Sending Undo (Cmd+Z) key")
+    sendUndoShortcut(synchronous: true)
+    exit(0)
+}
+
+private let singleInstanceLock = SingleInstanceLock()
+if !singleInstanceLock.acquire() {
+    let currentPID = ProcessInfo.processInfo.processIdentifier
+    let pids = Bundle.main.bundleIdentifier.map { bundleID in
+        NSRunningApplication.runningApplications(withBundleIdentifier: bundleID)
+            .filter { $0.processIdentifier != currentPID }
+            .map { String($0.processIdentifier) }
+            .joined(separator: ",")
+    } ?? ""
+    log("EXIT: Another MicAirHotkey instance already holds instance lock\(pids.isEmpty ? "" : " (PID=\(pids))")")
     exit(0)
 }
 

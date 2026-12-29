@@ -13,36 +13,38 @@
 ## 核心特性
 
 ### 1. 麦克风侧键 + 鼠标侧键双入口，独立模式
-- **麦克风侧键**：拦截 Insta360 Mic Air RX（`VID: 0x10d6`, `PID: 0x4803`）侧边单击信号（`Consumer Page 0x0C / Volume Increment 0xE9`），150ms 硬件防抖。
-- **鼠标侧键**（默认 4 号键，可在菜单栏切换 3 号键 / 4 号键 / 关闭）：无需插接收器也可触发语音输入。
+- **麦克风侧键**：仅独占拦截 Insta360 Mic Air RX（`VID: 0x10d6`, `PID: 0x4803`, `USB / Consumer Control 0x0C:0x01 / Volume Increment 0xE9`）侧边单击信号，基于硬件单调时钟 150ms 防抖。
+- **鼠标侧键**（默认 4 号键，可在菜单栏切换 3 号键 / 4 号键 / 关闭）：无需插接收器也可触发语音输入；还可选配 **「启用多击手势」**（默认关闭以保持单击零延迟；开启后支持 **单击听写 / 双击发送 `Return` / 三击撤销 `⌘Z`**，并在连击被打断或超过 3 击时进入静默保护期，防止残余三击误触发发送）。
 - **独立模式切换**：两个按键可分别设置为 **「说停即发（自动回车）」** 或 **「仅开关语音（不自动回车）」**，且可交叉混用——是否自动回车由**结束录音的那一下**决定。
 
-### 2. 多输入法自动识别与切换保护
-默认自动跟随当前系统输入源（也可在菜单栏手动固定）：
+### 2. 多输入法自动识别 + 自定义组合快捷键（兼容 Codex / ChatGPT 等）
+默认自动跟随当前系统输入源，也可在菜单栏手动固定或录制自定义快捷键：
 
-| 输入法 / 输入源 | 自动触发键 | 说明 |
+| 输入法 / 听写客户端 | 触发键 | 说明 |
 |---|---|---|
 | **豆包输入法** (`com.bytedance.inputmethod.doubaoime`) | `Fn` | 内置 Electron/WebView IME 唤醒与剪贴板兜底接管 |
 | **系统英文 `ABC`** (`com.apple.keylayout.ABC`) | 沿用最近语音键（默认 `Fn`） | 切英文时保留当前语音输入法，首次默认归给豆包 |
 | **微信输入法** (`com.tencent.inputmethod.wetype`) | 左 `Control` | 对应微信输入法语音快捷键 |
 | **Chatterfly** (`com.tencent.inputmethod.chatterfly`) | 左 `Option` | 菜单栏可手动固定为左/右 `Option` |
 | **Apple 自带拼音** (`SCIM` / `TCIM`) | `F5` | 对应系统 Apple 听写 |
+| **自定义快捷键**（含 Codex / ChatGPT 桌面端默认 `⌃⌥D`） | 任意组合键 / 单修饰键 | 菜单栏「设置自定义快捷键…」原生弹窗录制，拒绝纯字母/数字防误输入，预构造完整对称按键序列 |
 
 - **单次录音首尾锁定**：第 1 次按下锁住本次触发键，结束时一定发送同一个键。
 - **中途切输入法自动复位**：录音未结束时切换到另一款语音输入法，自动复位状态避免错位。
 
 ### 3. 智能上屏检测 &「说停即发」工作流
 - **第 1 次单击（开始）**：零延迟发送匹配触发键。针对豆包输入法，在可编辑文本框内发送前自动确认 AX 焦点与选区，并发送轻量唤醒脉冲，显著降低 Electron/WebView 输入框退回无焦点浮窗的概率。
-- **第 2 次单击（结束）**：以 50ms 间隔实时监测聚焦输入框文本变化：
+- **第 2 次单击（结束）**：以 50ms 间隔实时监测聚焦输入框文本变化（AX IPC 显式限定 50ms 超时，防止无响应应用拖死主线程）：
   - 文字上屏并连续稳定 **280ms** 无新变化后自动发送 `Return`（长语音 ≥5s 且刚吐出 ≤8 字时自动放宽至 **800ms** 防止半路截断）；
   - **豆包剪贴板兜底接管**：若豆包收尾未上屏而退回复制到剪贴板，自动在同一可编辑输入框内补发 `Cmd+V` 贴入（`说停即发` 模式贴入稳定后继续发送，`仅开关语音` 与外部停麦仅粘贴不发回车）；
-  - **键盘与侧键无缝混用**：被动监听键盘语音触发键（过滤组合键与长按，并辅以 CoreAudio 校验），支持「键盘开始 → 侧键结束并发送」与「侧键开始 → 键盘结束自动复位」；
-  - **发后校验与防误发**：发送 `Return` 400ms 后校验一次，若被输入框吞键则自动补发 1 次（检测到换行插入或输入框清空则跳过）；等待期间若切换应用或焦点，自动取消回车；全程未说话（空输入框）自动跳过空回车。
+  - **键盘与侧键无缝混用**：被动监听键盘语音触发键（支持单修饰键与自定义组合键，过滤误触与长按并辅以 CoreAudio 校验），支持「键盘开始 → 侧键结束并发送」与「侧键开始 → 键盘结束自动复位」；
+  - **多重输入安全护栏**：检测 `IsSecureEventInputEnabled()` 自动拦截密码框/安全输入注入；等待期间若检测到焦点切换、应用切换，或通过 `CGEventSource` 计数器检测到用户真实点击、滚轮、手动打字，立即取消自动回车；菜单展开/快捷键录制/锁屏期间禁发键；发送 `Return` 400ms 后校验一次，被吞键时补发 1 次（检测到换行插入或输入框清空则跳过）；全程未说话自动跳过空回车。
 
 ### 4. 自动默认输入管理 & 菜单栏状态联动
-- **自动默认输入（默认开启）**：插上 Mic Air 接收器时自动将其设为 macOS 默认输入设备（防止被蓝牙耳机抢占），拔出时自动恢复原输入设备或内置麦克风。
-- **菜单栏图标联动（不占 Dock）**：空闲 `mic`、麦克风活跃 `mic.fill`、未连接 `mic.slash`（通过 CoreAudio 实时同步）。
-- **稳定守护**：内置单实例互斥、断连/休眠/180s 超时自动复位、输入监控授权后每 3 秒自动热恢复、`launchd` 开机自启与崩溃自动拉起。
+- **自动默认输入（默认开启）**：插上 Mic Air 接收器时自动将其设为 macOS 默认输入设备（防止被蓝牙耳机抢占），拔出时自动恢复原输入设备或内置麦克风；监听 `kAudioHardwarePropertyServiceRestarted`，`coreaudiod` 重启后自动重绑。
+- **菜单栏图标联动（不占 Dock）**：空闲 `mic`、麦克风活跃 `mic.fill`、未连接 `mic.slash`、已暂停 `mic.badge.xmark`（通过 CoreAudio 实时同步）。
+- **暂停监听 & 诊断摘要**：菜单栏支持一键「暂停监听」（持久化保存，释放 HID 独占与鼠标拦截，开会/录屏免退出）和「复制诊断摘要」（仅复制脱敏状态到本机剪贴板，不跨设备同步）。
+- **稳定守护**：`flock` 内核文件锁单实例互斥、断连/休眠/息屏/锁屏/用户切换/180s 超时自动复位、输入监控授权后每 3 秒自动热恢复、`launchd` 开机自启与崩溃自动拉起。
 - **隐私友好**：运行日志（`~/Library/Logs/MicAirHotkey.log`）仅记录事件与字数长度，不记录正文内容，超 1MB 自动滚动截断。
 
 > **硬件说明**：Insta360 Mic Air 侧边键的**双击（开/关降噪，绿灯）**与**三击（开/关静音，红灯）**由麦克风发射器固件处理，不会上报为 HID 事件。
@@ -117,14 +119,16 @@ open ~/Applications/MicAirHotkey.app --args --settle-ms 280 --max-wait-ms 4500 -
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-option
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-right-option
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-dictation
+~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-custom
 ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-return
+~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --test-undo
 
 # 不注入按键，只运行确定性的本地逻辑自测
 MIC_AIR_HOTKEY_LOG_PATH=/tmp/MicAirHotkey-self-test.log \
   ~/Applications/MicAirHotkey.app/Contents/MacOS/MicAirHotkey --self-test
 ```
 
-`--self-test` 会检查按键映射、鼠标按键配置归一化、空文本判断和换行检测，不要求真实硬件。`--test-*` 是实际事件注入冒烟测试，需要已授予辅助功能与事件注入权限。
+`--self-test` 会检查按键映射、自定义组合键校验与对称事件序列、用户操作打断守卫、鼠标多击状态机、单实例 `flock` 锁、鼠标按键配置归一化、空文本判断和换行检测，不要求真实硬件。`--test-*` 是实际事件注入冒烟测试，需要已授予辅助功能与事件注入权限。
 
 ### 开机自启与崩溃自动拉起
 
@@ -150,11 +154,13 @@ launchctl kickstart -k gui/$(id -u)/com.kral.mic-air-hotkey
 
 ```text
 .
-├── main.swift     # 核心源码（HID 拦截、多输入法识别、AX 监听、CoreAudio、菜单栏 UI）
-├── build.sh       # 编译、签名并打包为 MicAirHotkey.app
-├── LICENSE        # MIT 开源协议
-├── README.md      # 项目文档
-└── 使用说明.md     # 面向终端用户的极简上手指南
+├── main.swift                       # 核心源码（HID 拦截、多输入法/自定义快捷键、AX 监听、CoreAudio、菜单栏 UI）
+├── build.sh                         # 编译、签名并打包为 MicAirHotkey.app
+├── Distribution/
+│   └── mic-air-hotkey.rb.in         # Homebrew 本地源码编译 Cask 模板（发布 Tag 后可填入版本与 SHA256 接入 Tap）
+├── LICENSE                          # MIT 开源协议
+├── README.md                        # 项目文档
+└── 使用说明.md                       # 面向终端用户的极简上手指南
 ```
 
 ---
