@@ -2,6 +2,7 @@ import Foundation
 import AppKit
 import Carbon
 import CoreAudio
+import IOBluetooth
 import IOKit.hid
 import IOKit.hidsystem
 import CoreGraphics
@@ -18,6 +19,7 @@ private let customShortcutDefaultsKey = "MicAirHotkeyCustomShortcut"
 private let autoDefaultInputDefaultsKey = "MicAirHotkeyAutoDefaultInput"
 private let pausedDefaultsKey = "MicAirHotkeyPaused"
 private let mouseMultiTapDefaultsKey = "MicAirHotkeyMouseMultiTap"
+private let btDirectEnabledDefaultsKey = "MicAirHotkeyBTDirectEnabled"
 private let launchAgentLabel = "com.kral.mic-air-hotkey"
 private let axMessagingTimeoutSec: Float = 0.05
 private let singleInstanceLockDir: String = {
@@ -117,8 +119,26 @@ private let userKeyboardEventTypes: [CGEventType] = [
     .flagsChanged
 ]
 
+private var physicalPointerEventCounter: UInt32 = 0
+private var physicalKeyboardEventCounter: UInt32 = 0
+private var physicalEventTapActive: Bool = false
+
 private func currentEventCounters(_ types: [CGEventType]) -> [UInt32] {
-    types.map { CGEventSource.counterForEventType(.combinedSessionState, eventType: $0) }
+    types.map { CGEventSource.counterForEventType(.hidSystemState, eventType: $0) }
+}
+
+private func currentUserPointerStamp() -> [UInt32] {
+    if physicalEventTapActive {
+        return [physicalPointerEventCounter]
+    }
+    return currentEventCounters(userPointerEventTypes)
+}
+
+private func currentUserKeyboardStamp() -> [UInt32] {
+    if physicalEventTapActive {
+        return [physicalKeyboardEventCounter]
+    }
+    return currentEventCounters(userKeyboardEventTypes)
 }
 
 private struct UserActivityGuard {
@@ -1267,8 +1287,14 @@ private final class HotkeyController {
         activeTrigger ?? triggerSelection.fixedTrigger(customShortcut: customShortcut) ?? lastMatchedTrigger
     }
 
-    var isDeviceConnected: Bool = false {
+    var isUSBDeviceConnected: Bool = false {
         didSet { onStateChanged?() }
+    }
+    var isBluetoothConnected: Bool = false {
+        didSet { onStateChanged?() }
+    }
+    var isDeviceConnected: Bool {
+        isUSBDeviceConnected || isBluetoothConnected
     }
     var isHIDSeized: Bool = false {
         didSet { onStateChanged?() }
@@ -1281,7 +1307,16 @@ private final class HotkeyController {
             }
         }
     }
-    var connectedDeviceName: String = "Insta360 Mic Air RX"
+    var usbDeviceName: String = "Insta360 Mic Air RX"
+    var connectedDeviceName: String {
+        if isUSBDeviceConnected {
+            return usbDeviceName
+        }
+        if isBluetoothConnected {
+            return btManager.connectedDisplayName
+        }
+        return "Insta360 Mic Air"
+    }
     private(set) var isDictating: Bool = false {
         didSet { onStateChanged?() }
     }
@@ -1351,7 +1386,7 @@ private final class HotkeyController {
         let isFirstEdge = mouseMultiTap.deadlineMs == nil && !mouseMultiTap.isBlocked(at: timestampMs)
         if pressed && isFirstEdge {
             mouseMultiTapStartPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
-            mouseMultiTapActivityGuard = UserActivityGuard(pointerStamp: currentEventCounters(userPointerEventTypes))
+            mouseMultiTapActivityGuard = UserActivityGuard(pointerStamp: currentUserPointerStamp())
         } else if mouseMultiTapStartPID != 0 {
             let currentPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             if currentPID != mouseMultiTapStartPID {
@@ -1361,8 +1396,8 @@ private final class HotkeyController {
             if var guardState = mouseMultiTapActivityGuard {
                 let synth = syntheticEventWindowState()
                 if let intervention = guardState.detectIntervention(
-                    pointerStamp: currentEventCounters(userPointerEventTypes),
-                    keyboardStamp: currentEventCounters(userKeyboardEventTypes),
+                    pointerStamp: currentUserPointerStamp(),
+                    keyboardStamp: currentUserKeyboardStamp(),
                     syntheticActive: synth.active,
                     syntheticVersion: synth.version
                 ) {
@@ -1404,8 +1439,8 @@ private final class HotkeyController {
             if var guardState = self.mouseMultiTapActivityGuard {
                 let synth = syntheticEventWindowState()
                 if let intervention = guardState.detectIntervention(
-                    pointerStamp: currentEventCounters(userPointerEventTypes),
-                    keyboardStamp: currentEventCounters(userKeyboardEventTypes),
+                    pointerStamp: currentUserPointerStamp(),
+                    keyboardStamp: currentUserKeyboardStamp(),
                     syntheticActive: synth.active,
                     syntheticVersion: synth.version
                 ) {
@@ -1474,14 +1509,22 @@ private final class HotkeyController {
         #endif
         let inputMonGranted = IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
         let stateDesc = isPaused ? "paused" : (isDictating ? "dictating" : (isMicAudioActive ? "mic-active" : "idle"))
-        let devDesc = isDeviceConnected ? "connected" : "disconnected"
+        let devDesc: String
+        if isUSBDeviceConnected {
+            devDesc = "usb-rx (\(usbDeviceName))"
+        } else if isBluetoothConnected {
+            devDesc = "bt-direct (\(btManager.diagnosticBrief))"
+        } else {
+            devDesc = "disconnected"
+        }
         let lines = [
-            "MicAirHotkey v5 · macOS \(osString) (\(arch))",
+            "MicAirHotkey v6 · macOS \(osString) (\(arch))",
             "State: \(stateDesc) | Device: \(devDesc) (HID seized: \(isHIDSeized ? "yes" : "no"))",
+            "BT Direct: enabled=\(btManager.isEnabled ? "yes" : "no"), state=\(btManager.stateDescription), bridge=\(btManager.audioBridgeSummary)",
             "Modes: mic=\(PressSource.mic.mode().rawValue), mouse=\(PressSource.mouse.mode().rawValue) (btn=\(mouseButton), multi-tap=\(mouseMultiTapEnabled ? "on" : "off"))",
             "Trigger: selection=\(triggerSelection.rawValue), effective=\(effectiveTrigger.rawValue), custom=\(customShortcut.displayString)",
             "Permissions: AX=\(AXIsProcessTrusted() ? "yes" : "no"), PostEvent=\(canPostSyntheticEvents() ? "yes" : "no"), InputMonitoring=\(inputMonGranted ? "yes" : "no")",
-            "Counters: audioRestarts=\(coreAudioRestartCount), secureBlocks=\(secureInputBlockCount), userCancels=\(userActivityCancelCount)"
+            "Counters: audioRestarts=\(coreAudioRestartCount), secureBlocks=\(secureInputBlockCount), userCancels=\(userActivityCancelCount), btButtons=\(btManager.btButtonCount)"
         ]
         return lines.joined(separator: "\n")
     }
@@ -1954,7 +1997,8 @@ private final class HotkeyController {
         startPasteboardChangeCount: Int
     ) {
         let watcherGeneration = sendGeneration
-        let initialPointerStamp = currentEventCounters(userPointerEventTypes)
+        let initialPointerStamp = currentUserPointerStamp()
+        let initialKeyboardStamp = currentUserKeyboardStamp()
         guard let initialStopSnap = stopSnapshot else {
             let dynamicFallbackMs: Int
             if speechSec < 3.0 {
@@ -1976,19 +2020,27 @@ private final class HotkeyController {
                     log("EVENT: Secure Event Input active during fallback -> cancel auto-send")
                     return
                 }
-                if currentEventCounters(userPointerEventTypes) != initialPointerStamp {
+                if currentUserPointerStamp() != initialPointerStamp {
                     self.userActivityCancelCount += 1
                     log("EVENT: User pointer/scroll activity during fallback -> cancel auto-send")
                     return
                 }
-                let synth = syntheticEventWindowState()
-                if !synth.active, synth.lastEndMs > 0 {
-                    let elapsedSinceSynthSec = Double(monotonicTimeMs() - synth.lastEndMs) / 1000.0
-                    let keyAgeSec = CGEventSource.secondsSinceLastEventType(.combinedSessionState, eventType: .keyDown)
-                    if elapsedSinceSynthSec > 0.25 && keyAgeSec < elapsedSinceSynthSec - 0.15 {
+                if physicalEventTapActive {
+                    if currentUserKeyboardStamp() != initialKeyboardStamp {
                         self.userActivityCancelCount += 1
                         log("EVENT: User keyboard activity during fallback -> cancel auto-send")
                         return
+                    }
+                } else {
+                    let synth = syntheticEventWindowState()
+                    if !synth.active, synth.lastEndMs > 0 {
+                        let elapsedSinceSynthSec = Double(monotonicTimeMs() - synth.lastEndMs) / 1000.0
+                        let keyAgeSec = CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: .keyDown)
+                        if elapsedSinceSynthSec > 0.25 && keyAgeSec < elapsedSinceSynthSec - 0.15 {
+                            self.userActivityCancelCount += 1
+                            log("EVENT: User keyboard activity during fallback -> cancel auto-send")
+                            return
+                        }
                     }
                 }
                 if stopFrontAppPID != 0,
@@ -2064,8 +2116,8 @@ private final class HotkeyController {
             }
             let synth = syntheticEventWindowState()
             if let intervention = activityGuard.detectIntervention(
-                pointerStamp: currentEventCounters(userPointerEventTypes),
-                keyboardStamp: currentEventCounters(userKeyboardEventTypes),
+                pointerStamp: currentUserPointerStamp(),
+                keyboardStamp: currentUserKeyboardStamp(),
                 syntheticActive: synth.active,
                 syntheticVersion: synth.version
             ) {
@@ -2280,6 +2332,7 @@ private func configureKeyboardTap() {
         CFMachPortInvalidate(tap)
         keyboardTap = nil
     }
+    physicalEventTapActive = false
     resetPendingKeyboardTrigger()
 
     let canListen = AXIsProcessTrusted() || IOHIDCheckAccess(kIOHIDRequestTypeListenEvent) == kIOHIDAccessTypeGranted
@@ -2311,12 +2364,21 @@ private func configureKeyboardTap() {
                 return Unmanaged.passUnretained(event)
             }
 
+            let sourcePID = event.getIntegerValueField(.eventSourceUnixProcessID)
+            let isPhysicalHardwareEvent = (sourcePID == 0)
+
             switch type {
             case .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+                if isPhysicalHardwareEvent && type != .otherMouseDown {
+                    physicalPointerEventCounter &+= 1
+                }
                 if pendingModifierTrigger != nil {
                     pendingModifierInvalidated = true
                 }
             case .keyDown:
+                if isPhysicalHardwareEvent {
+                    physicalKeyboardEventCounter &+= 1
+                }
                 if pendingModifierTrigger != nil {
                     pendingModifierInvalidated = true
                     return Unmanaged.passUnretained(event)
@@ -2380,6 +2442,7 @@ private func configureKeyboardTap() {
         return
     }
     keyboardTap = tap
+    physicalEventTapActive = true
     if let source = CFMachPortCreateRunLoopSource(nil, tap, 0) {
         keyboardTapSource = source
         CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes)
@@ -2408,18 +2471,23 @@ private let onDeviceMatched: IOHIDDeviceCallback = { _, _, _, device in
     let name = deviceName(device)
     let token = hidDeviceToken(device)
     matchedHIDDevices.insert(token)
-    controller.connectedDeviceName = name
-    controller.isDeviceConnected = !matchedHIDDevices.isEmpty
+    controller.usbDeviceName = name
+    controller.isUSBDeviceConnected = !matchedHIDDevices.isEmpty
+    btManager.handleUSBDevicePresenceChanged(connected: true)
     log("DEVICE CONNECTED: \(name) (matched=\(matchedHIDDevices.count), VID=0x\(String(targetVendorID, radix: 16)), PID=0x\(String(targetProductID, radix: 16)))")
 }
 
 private let onDeviceRemoved: IOHIDDeviceCallback = { _, _, _, device in
     let name = deviceName(device)
     matchedHIDDevices.remove(hidDeviceToken(device))
-    controller.isDeviceConnected = !matchedHIDDevices.isEmpty
+    let stillConnected = !matchedHIDDevices.isEmpty
+    controller.isUSBDeviceConnected = stillConnected
     log("DEVICE DISCONNECTED: \(name) (remaining=\(matchedHIDDevices.count))")
-    if matchedHIDDevices.isEmpty, controller.isDictating || controller.hasPendingAutoSend {
-        controller.resetDictationState(reason: "device disconnected")
+    if !stillConnected {
+        if !controller.isBluetoothConnected, controller.isDictating || controller.hasPendingAutoSend {
+            controller.resetDictationState(reason: "device disconnected")
+        }
+        btManager.handleUSBDevicePresenceChanged(connected: false)
     }
 }
 
@@ -2581,13 +2649,14 @@ private func syncMatchedHIDDevices(from manager: IOHIDManager) {
     if let devices = IOHIDManagerCopyDevices(manager) as? Set<IOHIDDevice> {
         matchedHIDDevices = Set(devices.map { hidDeviceToken($0) })
         if let first = devices.first {
-            controller.connectedDeviceName = deviceName(first)
+            controller.usbDeviceName = deviceName(first)
         }
-        controller.isDeviceConnected = !matchedHIDDevices.isEmpty
+        controller.isUSBDeviceConnected = !matchedHIDDevices.isEmpty
     } else {
         matchedHIDDevices.removeAll()
-        controller.isDeviceConnected = false
+        controller.isUSBDeviceConnected = false
     }
+    btManager.handleUSBDevicePresenceChanged(connected: controller.isUSBDeviceConnected)
 }
 
 private func applyHIDPauseState() {
@@ -2665,6 +2734,30 @@ private func deviceHasInputChannels(_ deviceID: AudioDeviceID) -> Bool {
     return buffers.contains { $0.mNumberChannels > 0 }
 }
 
+private func deviceHasOutputChannels(_ deviceID: AudioDeviceID) -> Bool {
+    var addr = AudioObjectPropertyAddress(
+        mSelector: kAudioDevicePropertyStreamConfiguration,
+        mScope: kAudioDevicePropertyScopeOutput,
+        mElement: kAudioObjectPropertyElementMain
+    )
+    var size: UInt32 = 0
+    guard AudioObjectGetPropertyDataSize(deviceID, &addr, 0, nil, &size) == noErr,
+          size >= UInt32(MemoryLayout<AudioBufferList>.size) else {
+        return false
+    }
+    let buffer = UnsafeMutableRawPointer.allocate(
+        byteCount: Int(size),
+        alignment: MemoryLayout<AudioBufferList>.alignment
+    )
+    defer { buffer.deallocate() }
+    guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, buffer) == noErr else {
+        return false
+    }
+    let listPtr = buffer.assumingMemoryBound(to: AudioBufferList.self)
+    let buffers = UnsafeMutableAudioBufferListPointer(listPtr)
+    return buffers.contains { $0.mNumberChannels > 0 }
+}
+
 private func audioDeviceName(_ deviceID: AudioDeviceID) -> String {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioObjectPropertyName,
@@ -2715,6 +2808,78 @@ private func isMicAirAudioDevice(_ deviceID: AudioDeviceID) -> Bool {
     return name.contains("mic air") || name.contains("insta360")
 }
 
+private func isBlackHole2chAudioDevice(_ deviceID: AudioDeviceID) -> Bool {
+    let name = audioDeviceName(deviceID).lowercased()
+    return name.contains("blackhole 2ch")
+}
+
+private func findBlackHole2chAudioDevice() -> AudioDeviceID? {
+    allAudioDevices().first {
+        isBlackHole2chAudioDevice($0) && deviceHasInputChannels($0) && deviceHasOutputChannels($0)
+    }
+}
+
+private func isAnyOtherProcessRunningAudioInput() -> Bool {
+    if #available(macOS 14.2, *) {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioHardwarePropertyProcessObjectList,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var size: UInt32 = 0
+        guard AudioObjectGetPropertyDataSize(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size) == noErr,
+              size > 0 else {
+            return false
+        }
+        let count = Int(size) / MemoryLayout<AudioObjectID>.size
+        var procs = [AudioObjectID](repeating: 0, count: count)
+        guard AudioObjectGetPropertyData(AudioObjectID(kAudioObjectSystemObject), &addr, 0, nil, &size, &procs) == noErr else {
+            return false
+        }
+        let selfPID = getpid()
+        for proc in procs {
+            var runAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyIsRunningInput,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var isRunning: UInt32 = 0
+            var runSize = UInt32(MemoryLayout<UInt32>.size)
+            guard AudioObjectGetPropertyData(proc, &runAddr, 0, nil, &runSize, &isRunning) == noErr,
+                  isRunning != 0 else {
+                continue
+            }
+            var pidAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyPID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var pid: pid_t = 0
+            var pidSize = UInt32(MemoryLayout<pid_t>.size)
+            if AudioObjectGetPropertyData(proc, &pidAddr, 0, nil, &pidSize, &pid) == noErr,
+               pid == selfPID {
+                continue
+            }
+            var bundleAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioProcessPropertyBundleID,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            var bundleCF: Unmanaged<CFString>?
+            var bundleSize = UInt32(MemoryLayout<Unmanaged<CFString>?>.size)
+            if AudioObjectGetPropertyData(proc, &bundleAddr, 0, nil, &bundleSize, &bundleCF) == noErr,
+               let bundleID = bundleCF?.takeRetainedValue() as String? {
+                let lower = bundleID.lowercased()
+                if lower.hasPrefix("com.apple.corespeech") || lower.hasPrefix("com.apple.siri") {
+                    continue
+                }
+            }
+            return true
+        }
+    }
+    return false
+}
+
 private func defaultInputAudioDevice() -> AudioDeviceID? {
     var addr = AudioObjectPropertyAddress(
         mSelector: kAudioHardwarePropertyDefaultInputDevice,
@@ -2758,10 +2923,40 @@ private final class CoreAudioMicMonitor {
     private var deviceRunningBlock: AudioObjectPropertyListenerBlock?
     private var systemChangeBlock: AudioObjectPropertyListenerBlock?
     private var serviceRestartBlock: AudioObjectPropertyListenerBlock?
+    private var processListBlock: AudioObjectPropertyListenerBlock?
+    private var btInputPollTimer: DispatchSourceTimer?
     private var previousNonMicAirInputUID: String?
     private var wasMicAirAudioPresent: Bool = false
     private var didSwitchDefaultInput: Bool = false
     private var pendingDefaultSyncWorkItem: DispatchWorkItem?
+    private var activeBridgeDeviceID: AudioDeviceID?
+
+    var isBluetoothAudioBridgeActive: Bool {
+        activeBridgeDeviceID != nil
+    }
+
+    func setBluetoothAudioBridgeDevice(_ deviceID: AudioDeviceID?) {
+        guard activeBridgeDeviceID != deviceID else { return }
+        activeBridgeDeviceID = deviceID
+        rebindDeviceListeners()
+        syncDefaultInputNow(force: deviceID != nil)
+    }
+
+    private func isManagedMicAirInput(_ deviceID: AudioDeviceID) -> Bool {
+        if isMicAirAudioDevice(deviceID) { return true }
+        if let bridgeID = activeBridgeDeviceID, deviceID == bridgeID { return true }
+        return false
+    }
+
+    private func preferredMicAirInput(in allInputs: [AudioDeviceID]) -> AudioDeviceID? {
+        if let usb = allInputs.first(where: { isMicAirAudioDevice($0) }) {
+            return usb
+        }
+        if let bridgeID = activeBridgeDeviceID, allInputs.contains(bridgeID) {
+            return bridgeID
+        }
+        return nil
+    }
 
     var autoDefaultInputEnabled: Bool {
         get {
@@ -2792,6 +2987,7 @@ private final class CoreAudioMicMonitor {
             log("AUDIO: coreaudiod restarted -> rebinding CoreAudio listeners")
             controller.recordCoreAudioRestart()
             self.start()
+            btManager.handleCoreAudioRestart()
         }
         serviceRestartBlock = restartBlock
 
@@ -2831,10 +3027,44 @@ private final class CoreAudioMicMonitor {
             restartBlock
         )
 
+        if #available(macOS 14.2, *) {
+            let procBlock: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
+                self?.updateMicActiveState()
+            }
+            processListBlock = procBlock
+            var procAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectAddPropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &procAddr,
+                DispatchQueue.main,
+                procBlock
+            )
+        }
+
         rebindDeviceListeners()
     }
 
     private func removeSystemListeners() {
+        btInputPollTimer?.cancel()
+        btInputPollTimer = nil
+        if #available(macOS 14.2, *), let procBlock = processListBlock {
+            var procAddr = AudioObjectPropertyAddress(
+                mSelector: kAudioHardwarePropertyProcessObjectList,
+                mScope: kAudioObjectPropertyScopeGlobal,
+                mElement: kAudioObjectPropertyElementMain
+            )
+            AudioObjectRemovePropertyListenerBlock(
+                AudioObjectID(kAudioObjectSystemObject),
+                &procAddr,
+                DispatchQueue.main,
+                procBlock
+            )
+            processListBlock = nil
+        }
         if let block = systemChangeBlock {
             var devicesAddr = AudioObjectPropertyAddress(
                 mSelector: kAudioHardwarePropertyDevices,
@@ -2892,11 +3122,12 @@ private final class CoreAudioMicMonitor {
         let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
         let micAirInputs = allInputs.filter { isMicAirAudioDevice($0) }
         // When Mic Air is absent, only observe the current default input.
-        // Watching every microphone makes an unrelated app (for example a
-        // video call on a Bluetooth headset) look like Mic Air dictation.
+        // Skip DeviceIsRunningSomewhere on the active BT bridge device (BlackHole 2ch)
+        // because MicAirHotkey itself drives its Output IOProc continuously.
         var targets = micAirInputs
         if let defaultID = defaultInputAudioDevice(),
            allInputs.contains(defaultID),
+           defaultID != activeBridgeDeviceID,
            !targets.contains(defaultID) {
             targets.append(defaultID)
         }
@@ -2916,8 +3147,22 @@ private final class CoreAudioMicMonitor {
             watchedDevices.append(deviceID)
         }
 
+        configureBTInputPollTimer()
         updateMicActiveState()
         scheduleSyncDefaultInput()
+    }
+
+    private func configureBTInputPollTimer() {
+        btInputPollTimer?.cancel()
+        btInputPollTimer = nil
+        guard activeBridgeDeviceID != nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .milliseconds(300), repeating: .milliseconds(300))
+        timer.setEventHandler { [weak self] in
+            self?.updateMicActiveState()
+        }
+        btInputPollTimer = timer
+        timer.resume()
     }
 
     func ensureMicAirDefaultInputIfEnabled() {
@@ -2937,12 +3182,12 @@ private final class CoreAudioMicMonitor {
 
     private func syncDefaultInputNow(force: Bool = false) {
         let allInputs = allAudioDevices().filter { deviceHasInputChannels($0) }
-        let micAirInput = allInputs.first { isMicAirAudioDevice($0) }
+        let micAirInput = preferredMicAirInput(in: allInputs)
         let currentDefault = defaultInputAudioDevice()
 
         guard autoDefaultInputEnabled else {
             wasMicAirAudioPresent = micAirInput != nil
-            if let cur = currentDefault, !isMicAirAudioDevice(cur), let uid = audioDeviceUID(cur) {
+            if let cur = currentDefault, !isManagedMicAirInput(cur), let uid = audioDeviceUID(cur) {
                 previousNonMicAirInputUID = uid
             }
             return
@@ -2959,14 +3204,14 @@ private final class CoreAudioMicMonitor {
             // action (e.g., pressing the Mic Air button or re-enabling the toggle).
             // A later manual choice of another microphone is respected until then.
             if currentDefault != micAirID, !newlyConnected, !force,
-               let currentDefault, !isMicAirAudioDevice(currentDefault),
+               let currentDefault, !isManagedMicAirInput(currentDefault),
                let uid = audioDeviceUID(currentDefault) {
                 previousNonMicAirInputUID = uid
                 didSwitchDefaultInput = false
             }
             if (newlyConnected || force), currentDefault != micAirID {
                 let prevName: String
-                if let cur = currentDefault, !isMicAirAudioDevice(cur) {
+                if let cur = currentDefault, !isManagedMicAirInput(cur) {
                     prevName = audioDeviceName(cur)
                     if let uid = audioDeviceUID(cur) {
                         previousNonMicAirInputUID = uid
@@ -3005,20 +3250,22 @@ private final class CoreAudioMicMonitor {
                 }
             }
             didSwitchDefaultInput = false
-        } else if let cur = currentDefault, !isMicAirAudioDevice(cur), let uid = audioDeviceUID(cur) {
+        } else if let cur = currentDefault, !isManagedMicAirInput(cur), let uid = audioDeviceUID(cur) {
             previousNonMicAirInputUID = uid
         }
     }
 
     private func updateMicActiveState() {
-        controller.isMicAudioActive = watchedDevices.contains { isAudioDeviceRunningSomewhere($0) }
+        let watchedRunning = watchedDevices.contains { isAudioDeviceRunningSomewhere($0) }
+        let btInputRunning = (activeBridgeDeviceID != nil) ? isAnyOtherProcessRunningAudioInput() : false
+        controller.isMicAudioActive = watchedRunning || btInputRunning
     }
 
     func restorePreviousDefaultInputIfNeeded() {
         guard autoDefaultInputEnabled, wasMicAirAudioPresent, didSwitchDefaultInput else { return }
         let inputs = allAudioDevices().filter { deviceHasInputChannels($0) }
         let current = defaultInputAudioDevice()
-        guard let current, isMicAirAudioDevice(current) else { return }
+        guard let current, isManagedMicAirInput(current) || isBlackHole2chAudioDevice(current) else { return }
         let restoreTarget = previousNonMicAirInputUID.flatMap { uid in
             inputs.first { audioDeviceUID($0) == uid }
         }
@@ -3038,6 +3285,1147 @@ private final class CoreAudioMicMonitor {
 }
 
 private let micMonitor = CoreAudioMicMonitor()
+
+// MARK: - Insta360 Mic Air Bluetooth Direct SPP + 48 kHz LC3 -> BlackHole 2ch Bridge
+
+private let micAirRFCOMMChannelID: BluetoothRFCOMMChannelID = 11
+private let micAirLC3DtUs: Int32 = 10_000
+private let micAirLC3SampleRateHz: Int32 = 48_000
+private let micAirLC3FrameBytes: Int = 120
+private let micAirLC3FrameSamples: Int = 480
+private let micAirAudioPacketSize: Int = 402
+private let micAirHostCameraID: String = "Insta360 X5+123456"
+private let micAirHostSNSuffix: String = "123456"
+
+private func crc16X25(_ bytes: UnsafeBufferPointer<UInt8>) -> UInt16 {
+    var crc: UInt16 = 0xFFFF
+    for byte in bytes {
+        crc ^= UInt16(byte)
+        for _ in 0..<8 {
+            if (crc & 0x0001) != 0 {
+                crc = (crc >> 1) ^ 0x8408
+            } else {
+                crc >>= 1
+            }
+        }
+    }
+    return crc ^ 0xFFFF
+}
+
+private func crc16X25(_ data: Data) -> UInt16 {
+    data.withUnsafeBytes { raw in
+        guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return 0 }
+        return crc16X25(UnsafeBufferPointer(start: base, count: data.count))
+    }
+}
+
+private func makeMicAirHostPacket(cmd: UInt8, payload: [UInt8]) -> [UInt8] {
+    let len = UInt16(payload.count)
+    // Host -> Mic Air sync header verified from Insta360 X5 firmware (instaAIP:0x13130):
+    // 0xFE 0xEF 0xFD <cmd> 0xFF 0xFF <len_lo> <len_hi> <payload...>
+    var packet: [UInt8] = [
+        0xFE, 0xEF, 0xFD, cmd, 0xFF, 0xFF,
+        UInt8(len & 0xFF), UInt8(len >> 8)
+    ]
+    packet.append(contentsOf: payload)
+    return packet
+}
+
+private struct MicAirSPPFrame: Equatable {
+    let proto: UInt8
+    let cmd: UInt8
+    let raw: Data
+}
+
+private struct MicAirSPPParser {
+    private var buffer = Data()
+
+    mutating func reset() {
+        buffer.removeAll(keepingCapacity: true)
+    }
+
+    mutating func append(_ chunk: Data) -> [MicAirSPPFrame] {
+        guard !chunk.isEmpty else { return [] }
+        buffer.append(chunk)
+        var frames: [MicAirSPPFrame] = []
+
+        while buffer.count >= 6 {
+            guard let syncOffset = findSyncOffset() else {
+                if let last = buffer.last, last == 0xFC {
+                    buffer = Data([0xFC])
+                } else {
+                    buffer.removeAll(keepingCapacity: true)
+                }
+                break
+            }
+            if syncOffset > 0 {
+                buffer.removeSubrange(0..<syncOffset)
+            }
+            guard buffer.count >= 6 else { break }
+
+            let proto = buffer[2]
+            if proto == 0xFD {
+                guard buffer.count >= 8 else { break }
+                let payloadLen = Int(buffer[6]) | (Int(buffer[7]) << 8)
+                if payloadLen > 2048 {
+                    buffer.removeFirst(2)
+                    continue
+                }
+                let totalLen = 8 + payloadLen
+                guard buffer.count >= totalLen else { break }
+                let packet = Data(buffer[0..<totalLen])
+                buffer.removeSubrange(0..<totalLen)
+                frames.append(MicAirSPPFrame(proto: proto, cmd: packet[3], raw: packet))
+            } else if proto == 0xFE {
+                let payloadLen = Int(buffer[5])
+                let totalLen = 6 + payloadLen
+                guard buffer.count >= totalLen else { break }
+                let packet = Data(buffer[0..<totalLen])
+                buffer.removeSubrange(0..<totalLen)
+                frames.append(MicAirSPPFrame(proto: proto, cmd: packet[3], raw: packet))
+            } else {
+                buffer.removeFirst(2)
+            }
+        }
+        return frames
+    }
+
+    private func findSyncOffset() -> Int? {
+        let count = buffer.count
+        guard count >= 2 else { return nil }
+        return buffer.withUnsafeBytes { raw -> Int? in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return nil }
+            for i in 0..<(count - 1) {
+                if ptr[i] == 0xFC && ptr[i + 1] == 0xEF {
+                    return i
+                }
+            }
+            return nil
+        }
+    }
+}
+
+private final class MicAirLC3Decoder {
+    private var decoderMem: UnsafeMutableRawPointer?
+    private var decoder: lc3_decoder_t?
+    private var pcm32 = [Int32](repeating: 0, count: micAirLC3FrameSamples)
+    private var floatScratch = [Float](repeating: 0, count: micAirLC3FrameSamples)
+
+    init() {
+        reset()
+    }
+
+    deinit {
+        if let mem = decoderMem {
+            mem.deallocate()
+        }
+    }
+
+    var isReady: Bool {
+        decoder != nil
+    }
+
+    func reset() {
+        let needed = Int(lc3_decoder_size(micAirLC3DtUs, micAirLC3SampleRateHz))
+        guard needed > 0 else { return }
+        if decoderMem == nil {
+            decoderMem = UnsafeMutableRawPointer.allocate(byteCount: needed, alignment: 16)
+        }
+        guard let mem = decoderMem else { return }
+        memset(mem, 0, needed)
+        decoder = lc3_setup_decoder(micAirLC3DtUs, micAirLC3SampleRateHz, 0, mem)
+    }
+
+    /// Decodes one 10 ms (120 B) LC3 frame (or runs PLC when `framePtr == nil`) and pushes 480 Float32 mono samples into `ring`.
+    @discardableResult
+    func decode(framePtr: UnsafePointer<UInt8>?, byteCount: Int32, into ring: OpaquePointer) -> Bool {
+        guard let dec = decoder else { return false }
+        let ret = pcm32.withUnsafeMutableBufferPointer { pcmBuf -> Int32 in
+            lc3_decode(dec, framePtr, byteCount, LC3_PCM_FORMAT_S24, pcmBuf.baseAddress, 1)
+        }
+        guard ret >= 0 else { return false }
+
+        // Insta360 Mic Air packs 16-bit PCM into 24-bit LC3 scale (1/256 = -48.16 dB),
+        // so the signed 24-bit integer output from LC3_PCM_FORMAT_S24 already sits in [-32768, 32767].
+        let invScale: Float = 1.0 / 32768.0
+        for i in 0..<micAirLC3FrameSamples {
+            let v = Float(pcm32[i]) * invScale
+            floatScratch[i] = min(1.0, max(-1.0, v))
+        }
+        floatScratch.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            _ = mic_air_ring_write(ring, base, UInt32(micAirLC3FrameSamples))
+        }
+        return true
+    }
+}
+
+private struct BlackHoleRenderContext {
+    var ring: OpaquePointer
+    var scratch: UnsafeMutablePointer<Float>
+    var scratchCapacity: Int
+    var deviceSampleRate: Double
+    var resamplePhase: Double
+    var prevSample: Float
+    var currSample: Float
+    var hasResamplePair: Bool
+    var lastOutputSample: Float
+    var primed: Bool
+}
+
+private let blackHoleOutputIOProc: AudioDeviceIOProc = { _, _, _, _, outOutputData, _, inClientData in
+    guard let clientData = inClientData else { return noErr }
+    let ctx = clientData.assumingMemoryBound(to: BlackHoleRenderContext.self)
+    let buffers = UnsafeMutableAudioBufferListPointer(outOutputData)
+    guard !buffers.isEmpty else { return noErr }
+
+    let firstBuf = buffers[0]
+    let channelsPerBuffer = Int(max(1, firstBuf.mNumberChannels))
+    let totalFloatsInFirst = Int(firstBuf.mDataByteSize) / MemoryLayout<Float>.size
+    let frameCount = totalFloatsInFirst / channelsPerBuffer
+    guard frameCount > 0 else { return noErr }
+
+    let ring = ctx.pointee.ring
+    // Consumer-only trim keeps streaming latency tight (~60 ms target, <= 150 ms ceiling)
+    _ = mic_air_ring_trim_to(ring, 7200, 2880)
+
+    let sr = ctx.pointee.deviceSampleRate
+    let direct48k = abs(sr - 48_000.0) <= 1.0
+    let count = min(frameCount, ctx.pointee.scratchCapacity)
+    let scratch = ctx.pointee.scratch
+
+    // Pre-buffer 50 ms (2400 samples) before playback starts to absorb 30 ms BT ACL bursts + jitter cleanly.
+    if !ctx.pointee.primed {
+        if mic_air_ring_available(ring) < 2400 {
+            memset(scratch, 0, count * MemoryLayout<Float>.size)
+            for buf in buffers {
+                guard let rawPtr = buf.mData else { continue }
+                memset(rawPtr, 0, Int(buf.mDataByteSize))
+            }
+            return noErr
+        }
+        ctx.pointee.primed = true
+    }
+
+    if direct48k {
+        let got = Int(mic_air_ring_read(ring, scratch, UInt32(count)))
+        if got > 0 {
+            ctx.pointee.lastOutputSample = scratch[got - 1]
+        }
+        if got < count {
+            let tail = ctx.pointee.lastOutputSample
+            let fadeLen = min(64, count - got)
+            for i in 0..<fadeLen {
+                let gain = Float(fadeLen - 1 - i) / Float(max(1, fadeLen))
+                scratch[got + i] = tail * gain
+            }
+            if got + fadeLen < count {
+                memset(scratch.advanced(by: got + fadeLen), 0, (count - got - fadeLen) * MemoryLayout<Float>.size)
+            }
+            ctx.pointee.lastOutputSample = 0.0
+            if got == 0 {
+                ctx.pointee.primed = false
+            }
+        }
+    } else {
+        // Fallback linear resampler if another app locked BlackHole 2ch to a non-48 kHz rate (e.g. 44.1 kHz)
+        let step = 48_000.0 / max(8_000.0, sr)
+        var phase = ctx.pointee.resamplePhase
+        var prevS = ctx.pointee.prevSample
+        var currS = ctx.pointee.currSample
+        var hasPair = ctx.pointee.hasResamplePair
+        var oneSample: Float = 0
+
+        if !hasPair {
+            if mic_air_ring_read(ring, &oneSample, 1) == 1 {
+                prevS = oneSample
+                if mic_air_ring_read(ring, &oneSample, 1) == 1 {
+                    currS = oneSample
+                    hasPair = true
+                }
+            }
+        }
+
+        var produced = 0
+        for i in 0..<count {
+            if !hasPair {
+                break
+            }
+            while phase >= 1.0 {
+                phase -= 1.0
+                prevS = currS
+                if mic_air_ring_read(ring, &oneSample, 1) == 1 {
+                    currS = oneSample
+                } else {
+                    hasPair = false
+                    break
+                }
+            }
+            if !hasPair {
+                break
+            }
+            let frac = Float(phase)
+            let s = prevS + (currS - prevS) * frac
+            scratch[i] = s
+            ctx.pointee.lastOutputSample = s
+            phase += step
+            produced = i + 1
+        }
+        ctx.pointee.resamplePhase = phase
+        ctx.pointee.prevSample = prevS
+        ctx.pointee.currSample = currS
+        ctx.pointee.hasResamplePair = hasPair
+
+        if produced < count {
+            let tail = ctx.pointee.lastOutputSample
+            let fadeLen = min(64, count - produced)
+            for i in 0..<fadeLen {
+                let gain = Float(fadeLen - 1 - i) / Float(max(1, fadeLen))
+                scratch[produced + i] = tail * gain
+            }
+            if produced + fadeLen < count {
+                memset(scratch.advanced(by: produced + fadeLen), 0, (count - produced - fadeLen) * MemoryLayout<Float>.size)
+            }
+            ctx.pointee.lastOutputSample = 0.0
+            if produced == 0 {
+                ctx.pointee.primed = false
+            }
+        }
+    }
+
+    // Write mono float buffer into every output buffer/channel (supports both interleaved stereo and non-interleaved)
+    for buf in buffers {
+        guard let rawPtr = buf.mData else { continue }
+        let outFloats = rawPtr.assumingMemoryBound(to: Float.self)
+        let chCount = Int(max(1, buf.mNumberChannels))
+        let bufFrames = Int(buf.mDataByteSize) / (MemoryLayout<Float>.size * chCount)
+        let writeFrames = min(bufFrames, count)
+        if chCount == 1 {
+            memcpy(outFloats, scratch, writeFrames * MemoryLayout<Float>.size)
+            if writeFrames < bufFrames {
+                memset(outFloats.advanced(by: writeFrames), 0, (bufFrames - writeFrames) * MemoryLayout<Float>.size)
+            }
+        } else {
+            for f in 0..<writeFrames {
+                let s = scratch[f]
+                let base = f * chCount
+                for c in 0..<chCount {
+                    outFloats[base + c] = s
+                }
+            }
+            if writeFrames < bufFrames {
+                memset(outFloats.advanced(by: writeFrames * chCount), 0, (bufFrames - writeFrames) * chCount * MemoryLayout<Float>.size)
+            }
+        }
+    }
+
+    return noErr
+}
+
+private final class BlackHoleAudioOutput {
+    private let ring: OpaquePointer
+    private var contextPtr: UnsafeMutablePointer<BlackHoleRenderContext>?
+    private var scratchPtr: UnsafeMutablePointer<Float>?
+    private var ioProcID: AudioDeviceIOProcID?
+    private(set) var deviceID: AudioDeviceID?
+    private(set) var deviceName: String?
+    private(set) var actualSampleRate: Double = 48_000.0
+    private(set) var isRunning: Bool = false
+
+    init() {
+        guard let r = mic_air_ring_create() else {
+            fatalError("Failed to allocate MicAirAudioRing")
+        }
+        self.ring = r
+    }
+
+    deinit {
+        stop()
+        mic_air_ring_destroy(ring)
+    }
+
+    var ringHandle: OpaquePointer { ring }
+
+    @discardableResult
+    func start() -> Bool {
+        if isRunning { return true }
+        guard let devID = findBlackHole2chAudioDevice() else {
+            log("BT AUDIO WARN: BlackHole 2ch not found (side button still works; install blackhole-2ch for BT audio)")
+            return false
+        }
+
+        let name = audioDeviceName(devID)
+        var sr = nominalSampleRate(of: devID)
+        if abs(sr - 48_000.0) > 1.0 {
+            if setNominalSampleRate(of: devID, rate: 48_000.0) {
+                sr = nominalSampleRate(of: devID)
+            }
+        }
+        if sr <= 0 { sr = 48_000.0 }
+
+        mic_air_ring_reset(ring)
+
+        let cap = 4096
+        let scratch = UnsafeMutablePointer<Float>.allocate(capacity: cap)
+        scratch.initialize(repeating: 0, count: cap)
+        let ctx = UnsafeMutablePointer<BlackHoleRenderContext>.allocate(capacity: 1)
+        ctx.initialize(to: BlackHoleRenderContext(
+            ring: ring,
+            scratch: scratch,
+            scratchCapacity: cap,
+            deviceSampleRate: sr,
+            resamplePhase: 0.0,
+            prevSample: 0.0,
+            currSample: 0.0,
+            hasResamplePair: false,
+            lastOutputSample: 0.0,
+            primed: false
+        ))
+
+        var procID: AudioDeviceIOProcID?
+        let createStatus = AudioDeviceCreateIOProcID(devID, blackHoleOutputIOProc, ctx, &procID)
+        guard createStatus == noErr, let validProcID = procID else {
+            ctx.deinitialize(count: 1)
+            ctx.deallocate()
+            scratch.deinitialize(count: cap)
+            scratch.deallocate()
+            log("BT AUDIO ERROR: AudioDeviceCreateIOProcID failed for \(name) (status=\(createStatus))")
+            return false
+        }
+
+        let startStatus = AudioDeviceStart(devID, validProcID)
+        guard startStatus == noErr else {
+            AudioDeviceDestroyIOProcID(devID, validProcID)
+            ctx.deinitialize(count: 1)
+            ctx.deallocate()
+            scratch.deinitialize(count: cap)
+            scratch.deallocate()
+            log("BT AUDIO ERROR: AudioDeviceStart failed for \(name) (status=\(startStatus))")
+            return false
+        }
+
+        self.deviceID = devID
+        self.deviceName = name
+        self.actualSampleRate = sr
+        self.ioProcID = validProcID
+        self.contextPtr = ctx
+        self.scratchPtr = scratch
+        self.isRunning = true
+        log("BT AUDIO: Streaming 48 kHz LC3 -> \(name) (deviceRate=\(Int(sr)) Hz)")
+        return true
+    }
+
+    func stop() {
+        guard isRunning, let devID = deviceID, let procID = ioProcID else { return }
+        _ = AudioDeviceStop(devID, procID)
+        _ = AudioDeviceDestroyIOProcID(devID, procID)
+        if let ctx = contextPtr {
+            ctx.deinitialize(count: 1)
+            ctx.deallocate()
+            contextPtr = nil
+        }
+        if let scratch = scratchPtr {
+            scratch.deinitialize(count: 4096)
+            scratch.deallocate()
+            scratchPtr = nil
+        }
+        self.ioProcID = nil
+        self.deviceID = nil
+        self.deviceName = nil
+        self.isRunning = false
+        mic_air_ring_reset(ring)
+        log("BT AUDIO: Stopped BlackHole 2ch output bridge")
+    }
+
+    private func nominalSampleRate(of deviceID: AudioDeviceID) -> Double {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var rate: Float64 = 0
+        var size = UInt32(MemoryLayout<Float64>.size)
+        guard AudioObjectGetPropertyData(deviceID, &addr, 0, nil, &size, &rate) == noErr else {
+            return 0
+        }
+        return rate
+    }
+
+    private func setNominalSampleRate(of deviceID: AudioDeviceID, rate: Double) -> Bool {
+        var addr = AudioObjectPropertyAddress(
+            mSelector: kAudioDevicePropertyNominalSampleRate,
+            mScope: kAudioObjectPropertyScopeGlobal,
+            mElement: kAudioObjectPropertyElementMain
+        )
+        var target: Float64 = rate
+        let size = UInt32(MemoryLayout<Float64>.size)
+        return AudioObjectSetPropertyData(deviceID, &addr, 0, nil, size, &target) == noErr
+    }
+}
+
+private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDelegate {
+    private let audioQueue = DispatchQueue(label: "com.kral.mic-air-hotkey.bt-audio", qos: .userInteractive)
+    private let audioOutput = BlackHoleAudioOutput()
+    private let lc3Decoder = MicAirLC3Decoder()
+    private var sppParser = MicAirSPPParser()
+
+    private var activeDevice: IOBluetoothDevice?
+    private var channel: IOBluetoothRFCOMMChannel?
+    private var reconnectTimer: DispatchSourceTimer?
+    private var watchdogTimer: DispatchSourceTimer?
+    private var pendingRetryWorkItem: DispatchWorkItem?
+    private var connectTimeoutWorkItem: DispatchWorkItem?
+    private var handshakeWorkItems: [DispatchWorkItem] = []
+
+    private var usbRXPresent: Bool = false
+    private var userManuallyDisconnected: Bool = false
+    private var isOpeningBaseband: Bool = false
+    private var isOpeningRFCOMM: Bool = false
+    private var rfcommAttempt: Int = 0
+    private var repliedCameraType: Bool = false
+    private var lastRxTime: Date = .distantPast
+    private var lastAudioSeq: UInt16?
+    private var suppressReconnectLogUntil: Date = .distantPast
+
+    private(set) var isConnected: Bool = false
+    private(set) var pairedDeviceName: String?
+    private(set) var batteryPercent: Int?
+    private(set) var isDenoiseEnabled: Bool?
+    private(set) var isLedEnabled: Bool?
+    private(set) var firmwareVersion: String?
+    private(set) var rxAudioPackets: UInt64 = 0
+    private(set) var crcErrors: UInt64 = 0
+    private(set) var plcFrames: UInt64 = 0
+    private(set) var btButtonCount: UInt64 = 0
+
+    var isEnabled: Bool {
+        get {
+            if UserDefaults.standard.object(forKey: btDirectEnabledDefaultsKey) == nil {
+                return true
+            }
+            return UserDefaults.standard.bool(forKey: btDirectEnabledDefaultsKey)
+        }
+        set {
+            UserDefaults.standard.set(newValue, forKey: btDirectEnabledDefaultsKey)
+            log("BT: Bluetooth Direct mode \(newValue ? "enabled" : "disabled")")
+            if newValue {
+                userManuallyDisconnected = false
+                scheduleReconnectTimer()
+                if !usbRXPresent {
+                    attemptConnect(userInitiated: true)
+                }
+            } else {
+                disconnect(reason: "disabled by user", manual: false)
+            }
+            controller.onStateChanged?()
+        }
+    }
+
+    var isConnecting: Bool {
+        isOpeningBaseband || isOpeningRFCOMM
+    }
+
+    var connectedDisplayName: String {
+        let base = pairedDeviceName ?? "Insta360 Mic Air"
+        if let bat = batteryPercent {
+            return "\(base)（蓝牙直连 · \(bat)%）"
+        }
+        return "\(base)（蓝牙直连）"
+    }
+
+    var stateDescription: String {
+        if usbRXPresent { return "yielded-to-usb-rx" }
+        if !isEnabled { return "disabled" }
+        if isConnected { return "connected" }
+        if isConnecting { return "connecting" }
+        if findPairedMicAirDevice() == nil { return "not-paired" }
+        return userManuallyDisconnected ? "disconnected-manual" : "scanning"
+    }
+
+    var audioBridgeSummary: String {
+        if audioOutput.isRunning, let name = audioOutput.deviceName {
+            return "\(name) (\(Int(audioOutput.actualSampleRate))Hz, pkts=\(rxAudioPackets), crcErr=\(crcErrors), plc=\(plcFrames))"
+        }
+        if findBlackHole2chAudioDevice() != nil {
+            return "BlackHole 2ch (standby)"
+        }
+        return "BlackHole 2ch missing"
+    }
+
+    var diagnosticBrief: String {
+        var parts: [String] = []
+        if let fw = firmwareVersion { parts.append("FW \(fw)") }
+        if let bat = batteryPercent { parts.append("bat=\(bat)%") }
+        if let dn = isDenoiseEnabled { parts.append("denoise=\(dn ? "on" : "off")") }
+        parts.append("audio=\(audioOutput.isRunning ? "BlackHole" : "off")")
+        return parts.joined(separator: ", ")
+    }
+
+    var hasPairedMicAir: Bool {
+        findPairedMicAirDevice() != nil
+    }
+
+    var isBlackHoleAvailable: Bool {
+        findBlackHole2chAudioDevice() != nil
+    }
+
+    var isAudioBridgeRunning: Bool {
+        audioOutput.isRunning
+    }
+
+    func start() {
+        usbRXPresent = controller.isUSBDeviceConnected
+        if let dev = findPairedMicAirDevice() {
+            pairedDeviceName = dev.name ?? "Insta360 Mic Air"
+        }
+        scheduleReconnectTimer()
+        if isEnabled && !usbRXPresent {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1200)) { [weak self] in
+                self?.attemptConnect(userInitiated: false)
+            }
+        }
+    }
+
+    func stopForShutdownOrSleep(reason: String) {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+        disconnect(reason: reason, manual: false)
+    }
+
+    func resumeAfterWake() {
+        scheduleReconnectTimer()
+        guard isEnabled && !usbRXPresent && !userManuallyDisconnected else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+            self?.attemptConnect(userInitiated: false)
+        }
+    }
+
+    func handleUSBDevicePresenceChanged(connected: Bool) {
+        let changed = usbRXPresent != connected
+        usbRXPresent = connected
+        if connected {
+            if isConnected || isConnecting {
+                log("BT: USB RX connected -> yielding Bluetooth Direct link")
+                disconnect(reason: "USB RX connected", manual: false)
+            }
+        } else if changed && isEnabled && !userManuallyDisconnected {
+            log("BT: USB RX disconnected -> resuming Bluetooth Direct auto-connect")
+            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+                self?.attemptConnect(userInitiated: false)
+            }
+        }
+    }
+
+    func handleCoreAudioRestart() {
+        guard isConnected else { return }
+        log("BT AUDIO: Restarting BlackHole 2ch bridge after coreaudiod restart")
+        audioOutput.stop()
+        if audioOutput.start() {
+            micMonitor.setBluetoothAudioBridgeDevice(audioOutput.deviceID)
+        } else {
+            micMonitor.setBluetoothAudioBridgeDevice(nil)
+        }
+        controller.onStateChanged?()
+    }
+
+    func connectManually() {
+        userManuallyDisconnected = false
+        guard isEnabled else {
+            isEnabled = true
+            return
+        }
+        guard !usbRXPresent else {
+            log("BT: Cannot connect Bluetooth Direct while USB RX is plugged in")
+            return
+        }
+        attemptConnect(userInitiated: true)
+    }
+
+    func disconnectManually() {
+        disconnect(reason: "manual disconnect", manual: true)
+    }
+
+    func setDenoise(_ enabled: Bool) {
+        guard isConnected else { return }
+        let val: UInt8 = enabled ? 1 : 0
+        // Verified from X5 RTOS 0x36f820 (SetTRCDenoise) -> instaAIP:0x30b60 -> 0x13284(0x82, &val, 4)
+        let pkt = makeMicAirHostPacket(cmd: 0xF3, payload: [0x82, 0x04, val, 0x00, 0x00, 0x00])
+        sendHostPacket(label: "SetDenoise(\(val))", bytes: pkt)
+        isDenoiseEnabled = enabled
+        controller.onStateChanged?()
+    }
+
+    func setIndicatorLed(_ enabled: Bool) {
+        guard isConnected else { return }
+        let val: UInt8 = enabled ? 1 : 0
+        // Verified from X5 RTOS 0x36f8c0 (SetTRCIndicateLight) -> instaAIP:0x30b28 -> 0x13284(0x8b, &val, 4)
+        let pkt = makeMicAirHostPacket(cmd: 0xF3, payload: [0x8B, 0x04, val, 0x00, 0x00, 0x00])
+        sendHostPacket(label: "SetIndicatorLed(\(val))", bytes: pkt)
+        isLedEnabled = enabled
+        controller.onStateChanged?()
+    }
+
+    private func scheduleReconnectTimer() {
+        reconnectTimer?.cancel()
+        reconnectTimer = nil
+        guard isEnabled else { return }
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .seconds(6), repeating: .seconds(6))
+        timer.setEventHandler { [weak self] in
+            guard let self = self else { return }
+            guard self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected,
+                  !self.isConnected, !self.isConnecting else { return }
+            self.attemptConnect(userInitiated: false)
+        }
+        reconnectTimer = timer
+        timer.resume()
+    }
+
+    private func findPairedMicAirDevice() -> IOBluetoothDevice? {
+        guard let paired = IOBluetoothDevice.pairedDevices() as? [IOBluetoothDevice] else {
+            return nil
+        }
+        return paired.first { dev in
+            let name = (dev.name ?? "").lowercased()
+            return name.contains("insta360 mic air") || name.contains("mic air")
+        }
+    }
+
+    private func attemptConnect(userInitiated: Bool) {
+        guard isEnabled, !usbRXPresent, !isConnected, !isConnecting else { return }
+        guard let dev = findPairedMicAirDevice() else {
+            if userInitiated {
+                log("BT: No paired Insta360 Mic Air found in macOS Bluetooth settings")
+            }
+            pairedDeviceName = nil
+            return
+        }
+
+        activeDevice = dev
+        pairedDeviceName = dev.name ?? "Insta360 Mic Air"
+        rfcommAttempt = 0
+        pendingRetryWorkItem?.cancel()
+        pendingRetryWorkItem = nil
+
+        if dev.isConnected() {
+            if userInitiated || Date() >= suppressReconnectLogUntil {
+                log("BT: Paired \(pairedDeviceName ?? "Mic Air") baseband already connected -> opening RFCOMM Ch \(micAirRFCOMMChannelID)")
+            }
+            openRFCOMM(on: dev)
+            return
+        }
+
+        isOpeningBaseband = true
+        controller.onStateChanged?()
+        if userInitiated || Date() >= suppressReconnectLogUntil {
+            log("BT: Connecting baseband to \(pairedDeviceName ?? "Mic Air") (\(dev.addressString ?? "?"))...")
+            suppressReconnectLogUntil = Date().addingTimeInterval(30)
+        }
+        scheduleConnectTimeout(stage: "baseband")
+        let ret = dev.openConnection(self, withPageTimeout: 5000, authenticationRequired: false)
+        if ret != kIOReturnSuccess {
+            cancelConnectTimeout()
+            isOpeningBaseband = false
+            controller.onStateChanged?()
+            if userInitiated {
+                log("BT: openConnection start failed (0x\(String(UInt32(bitPattern: ret), radix: 16)))")
+            }
+        }
+    }
+
+    private func scheduleConnectTimeout(stage: String) {
+        connectTimeoutWorkItem?.cancel()
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self else { return }
+            self.connectTimeoutWorkItem = nil
+            guard !self.isConnected, self.isOpeningBaseband || self.isOpeningRFCOMM else { return }
+            log("BT: \(stage) connect attempt timed out -> resetting connecting state")
+            self.isOpeningBaseband = false
+            self.isOpeningRFCOMM = false
+            if let ch = self.channel, !ch.isOpen() {
+                ch.setDelegate(nil)
+                self.channel = nil
+            }
+            controller.onStateChanged?()
+        }
+        connectTimeoutWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8), execute: item)
+    }
+
+    private func cancelConnectTimeout() {
+        connectTimeoutWorkItem?.cancel()
+        connectTimeoutWorkItem = nil
+    }
+
+    @objc(connectionComplete:status:)
+    func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.cancelConnectTimeout()
+            self.isOpeningBaseband = false
+            guard self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected else {
+                controller.onStateChanged?()
+                return
+            }
+            guard status == kIOReturnSuccess, let dev = device else {
+                controller.onStateChanged?()
+                return
+            }
+            log("BT: Baseband connected to \(dev.name ?? "Mic Air") -> opening RFCOMM Ch \(micAirRFCOMMChannelID)")
+            self.openRFCOMM(on: dev)
+        }
+    }
+
+    private func openRFCOMM(on device: IOBluetoothDevice) {
+        guard isEnabled, !usbRXPresent, !userManuallyDisconnected else { return }
+        rfcommAttempt += 1
+        isOpeningRFCOMM = true
+        controller.onStateChanged?()
+        scheduleConnectTimeout(stage: "rfcomm")
+
+        var ch: IOBluetoothRFCOMMChannel?
+        let ret = device.openRFCOMMChannelAsync(&ch, withChannelID: micAirRFCOMMChannelID, delegate: self)
+        if ret != kIOReturnSuccess {
+            cancelConnectTimeout()
+            isOpeningRFCOMM = false
+            if rfcommAttempt < 2 {
+                scheduleRFCOMMRetry(on: device, status: ret)
+            } else {
+                log("BT: openRFCOMMChannelAsync failed (0x\(String(UInt32(bitPattern: ret), radix: 16)))")
+                controller.onStateChanged?()
+            }
+            return
+        }
+        self.channel = ch
+    }
+
+    private func scheduleRFCOMMRetry(on device: IOBluetoothDevice, status: IOReturn) {
+        pendingRetryWorkItem?.cancel()
+        log("BT: RFCOMM Ch \(micAirRFCOMMChannelID) attempt \(rfcommAttempt) failed (0x\(String(UInt32(bitPattern: status), radix: 16))), retrying in 1s")
+        let item = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected, !self.isConnected else { return }
+            self.openRFCOMM(on: device)
+        }
+        pendingRetryWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1), execute: item)
+    }
+
+    func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.cancelConnectTimeout()
+            self.isOpeningRFCOMM = false
+            guard error == kIOReturnSuccess, let ch = rfcommChannel, ch.isOpen() else {
+                self.channel = nil
+                if self.rfcommAttempt < 2, let dev = self.activeDevice, self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected {
+                    self.scheduleRFCOMMRetry(on: dev, status: error)
+                } else {
+                    log("BT: RFCOMM Ch \(micAirRFCOMMChannelID) open failed (0x\(String(UInt32(bitPattern: error), radix: 16)))")
+                    controller.onStateChanged?()
+                }
+                return
+            }
+
+            self.channel = ch
+            self.isConnected = true
+            self.repliedCameraType = false
+            self.lastRxTime = Date()
+            self.rxAudioPackets = 0
+            self.crcErrors = 0
+            self.plcFrames = 0
+            self.audioQueue.sync {
+                self.sppParser.reset()
+                self.lc3Decoder.reset()
+                self.lastAudioSeq = nil
+            }
+
+            let bridgeStarted = self.audioOutput.start()
+            micMonitor.setBluetoothAudioBridgeDevice(bridgeStarted ? self.audioOutput.deviceID : nil)
+            controller.isBluetoothConnected = true
+            log("BT CONNECTED: \(self.pairedDeviceName ?? "Insta360 Mic Air") (RFCOMM Ch \(micAirRFCOMMChannelID), bridge=\(bridgeStarted ? (self.audioOutput.deviceName ?? "BlackHole 2ch") : "none"))")
+
+            self.startWatchdog()
+            self.scheduleHandshakeSequence()
+        }
+    }
+
+    private func scheduleHandshakeSequence() {
+        cancelHandshakeWorkItems()
+
+        // Step 1 (+150ms): GetAudioFeature -> wakes Mic Air to report SN/FW/battery/denoise/LED & ask 0x57
+        let step1 = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isConnected else { return }
+            let pkt = makeMicAirHostPacket(cmd: 0xF3, payload: [0x02, 0x00])
+            self.sendHostPacket(label: "GetAudioFeature(0xf3 02 00)", bytes: pkt)
+        }
+        // Step 2 (+900ms): SppWakeup -> binds camera SN suffix (6 ASCII bytes)
+        let step2 = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isConnected else { return }
+            let pkt = makeMicAirHostPacket(cmd: 0x07, payload: Array(micAirHostSNSuffix.utf8))
+            self.sendHostPacket(label: "SppWakeup(0x07)", bytes: pkt)
+        }
+        // Step 3 (+1500ms fallback): NotifyCameraType if Mic Air didn't explicitly query 0x57 first
+        let step3 = DispatchWorkItem { [weak self] in
+            guard let self = self, self.isConnected, !self.repliedCameraType else { return }
+            self.sendCameraTypeReply()
+        }
+        handshakeWorkItems = [step1, step2, step3]
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: step1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(900), execute: step2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500), execute: step3)
+    }
+
+    private func cancelHandshakeWorkItems() {
+        handshakeWorkItems.forEach { $0.cancel() }
+        handshakeWorkItems.removeAll()
+    }
+
+    private func sendCameraTypeReply() {
+        repliedCameraType = true
+        let pkt = makeMicAirHostPacket(cmd: 0x57, payload: Array(micAirHostCameraID.utf8))
+        sendHostPacket(label: "NotifyCameraType(0x57)", bytes: pkt)
+    }
+
+    private func sendHostPacket(label: String, bytes: [UInt8]) {
+        guard let ch = channel, ch.isOpen() else { return }
+        var mutable = bytes
+        let r = ch.writeAsync(&mutable, length: UInt16(mutable.count), refcon: nil)
+        if r != kIOReturnSuccess {
+            log("BT TX ERROR [\(label)]: 0x\(String(UInt32(bitPattern: r), radix: 16))")
+        } else {
+            log("BT TX [\(label)] (\(bytes.count)B)")
+        }
+    }
+
+    private func startWatchdog() {
+        watchdogTimer?.cancel()
+        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
+        timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
+        timer.setEventHandler { [weak self] in
+            guard let self = self, self.isConnected else { return }
+            let silentSec = Date().timeIntervalSince(self.lastRxTime)
+            if silentSec > 5.0 {
+                log("BT WATCHDOG: No data for \(String(format: "%.1f", silentSec))s -> closing stale link")
+                self.disconnect(reason: "rx watchdog timeout", manual: false)
+            }
+        }
+        watchdogTimer = timer
+        timer.resume()
+    }
+
+    func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
+        guard dataLength > 0 else { return }
+        let chunk = Data(bytes: dataPointer, count: dataLength)
+        lastRxTime = Date()
+        audioQueue.async { [weak self] in
+            self?.processIncomingChunk(chunk)
+        }
+    }
+
+    private func processIncomingChunk(_ chunk: Data) {
+        let frames = sppParser.append(chunk)
+        for frame in frames {
+            guard frame.proto == 0xFD else { continue }
+            switch frame.cmd {
+            case 0xF1:
+                handleAudioPacket(frame.raw)
+            case 0x86:
+                handleButtonPacket(frame.raw)
+            case 0xCE:
+                handleBatteryPacket(frame.raw)
+            case 0x84:
+                handleDeviceInfoPacket(frame.raw)
+            case 0x57:
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self, self.isConnected else { return }
+                    self.sendCameraTypeReply()
+                }
+            case 0xF3:
+                handleFeaturePacket(frame.raw)
+            default:
+                break
+            }
+        }
+    }
+
+    private func handleAudioPacket(_ pkt: Data) {
+        guard pkt.count == micAirAudioPacketSize else { return }
+        let expectedCRC = UInt16(pkt[10]) | (UInt16(pkt[11]) << 8)
+        let computedCRC = crc16X25(pkt.subdata(in: 16..<micAirAudioPacketSize))
+        guard computedCRC == expectedCRC else {
+            crcErrors += 1
+            return
+        }
+
+        let seq = UInt16(pkt[8]) | (UInt16(pkt[9]) << 8)
+        let ring = audioOutput.ringHandle
+        if let prev = lastAudioSeq {
+            let gap = Int(seq &- prev) &- 1
+            if gap > 0 && gap <= 3 {
+                for _ in 0..<(gap * 3) {
+                    _ = lc3Decoder.decode(framePtr: nil, byteCount: 0, into: ring)
+                    plcFrames += 1
+                }
+            }
+        }
+        lastAudioSeq = seq
+        rxAudioPackets += 1
+
+        pkt.withUnsafeBytes { raw in
+            guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            for sub in 0..<3 {
+                let frameOffset = 16 + sub * 128 + 8
+                if !lc3Decoder.decode(framePtr: base.advanced(by: frameOffset), byteCount: Int32(micAirLC3FrameBytes), into: ring) {
+                    _ = lc3Decoder.decode(framePtr: nil, byteCount: 0, into: ring)
+                    plcFrames += 1
+                }
+            }
+        }
+    }
+
+    private func handleButtonPacket(_ pkt: Data) {
+        guard pkt.count >= 11 else { return }
+        let buttonID = pkt[9]
+        let state = pkt[10]
+        let eventTimeMs = monotonicTimeMs()
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            self.btButtonCount += 1
+            log("BT EVENT: Side button packet (cmd=0x86, b8=0x\(String(format: "%02x", pkt[8])), id=\(buttonID), state=\(state))")
+            guard buttonID == 0 && state == 0 else { return }
+            guard !controller.isPaused else {
+                log("BT EVENT: Side button ignored while paused")
+                return
+            }
+            controller.handleVoicePress(from: .mic, eventTimeMs: eventTimeMs)
+        }
+    }
+
+    private func handleBatteryPacket(_ pkt: Data) {
+        guard pkt.count >= 11 else { return }
+        let bat = Int(pkt[10])
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.batteryPercent != bat {
+                self.batteryPercent = bat
+                log("BT STATUS: Battery = \(bat)%")
+                controller.onStateChanged?()
+            }
+        }
+    }
+
+    private func handleDeviceInfoPacket(_ pkt: Data) {
+        guard pkt.count > 8 else { return }
+        let payload = pkt.subdata(in: 8..<pkt.count).prefix(while: { $0 != 0 })
+        guard let info = String(data: payload, encoding: .utf8), !info.isEmpty else { return }
+        var parsedFW: String?
+        if let fwRange = info.range(of: "_FW_") {
+            let afterFW = info[fwRange.upperBound...]
+            if let hwRange = afterFW.range(of: "_HW_") {
+                parsedFW = String(afterFW[..<hwRange.lowerBound])
+            } else {
+                parsedFW = String(afterFW)
+            }
+        }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            if self.firmwareVersion != (parsedFW ?? info) {
+                self.firmwareVersion = parsedFW ?? info
+                log("BT STATUS: Device info = \(info)")
+                controller.onStateChanged?()
+            }
+        }
+    }
+
+    private func handleFeaturePacket(_ pkt: Data) {
+        guard pkt.count >= 9 else { return }
+        let subcmd = pkt[8]
+        if subcmd == 0x05 && pkt.count >= 11 {
+            let denoiseOn = pkt[10] != 0
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.isDenoiseEnabled != denoiseOn {
+                    self.isDenoiseEnabled = denoiseOn
+                    log("BT STATUS: Denoise = \(denoiseOn ? "ON (green LED)" : "OFF (blue LED)")")
+                    controller.onStateChanged?()
+                }
+            }
+        } else if subcmd == 0x10 && pkt.count >= 11 {
+            let ledOn = pkt[10] != 0
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                if self.isLedEnabled != ledOn {
+                    self.isLedEnabled = ledOn
+                    log("BT STATUS: Indicator LED = \(ledOn ? "ON" : "OFF")")
+                    controller.onStateChanged?()
+                }
+            }
+        }
+    }
+
+    func rfcommChannelClosed(_ rfcommChannel: IOBluetoothRFCOMMChannel!) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self else { return }
+            guard self.channel == nil || self.channel === rfcommChannel else { return }
+            self.handleDisconnected(reason: "RFCOMM closed by peer")
+        }
+    }
+
+    private func disconnect(reason: String, manual: Bool) {
+        if manual {
+            userManuallyDisconnected = true
+        }
+        pendingRetryWorkItem?.cancel()
+        pendingRetryWorkItem = nil
+        cancelConnectTimeout()
+        cancelHandshakeWorkItems()
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+        isOpeningBaseband = false
+        isOpeningRFCOMM = false
+
+        if let ch = channel {
+            ch.setDelegate(nil)
+            if ch.isOpen() {
+                _ = ch.close()
+            }
+            channel = nil
+        }
+        handleDisconnected(reason: reason)
+    }
+
+    private func handleDisconnected(reason: String) {
+        let wasConnected = isConnected
+        cancelHandshakeWorkItems()
+        watchdogTimer?.cancel()
+        watchdogTimer = nil
+        isOpeningRFCOMM = false
+        channel = nil
+        isConnected = false
+        batteryPercent = nil
+        isDenoiseEnabled = nil
+        isLedEnabled = nil
+        repliedCameraType = false
+
+        audioQueue.sync {
+            self.sppParser.reset()
+            self.lastAudioSeq = nil
+        }
+        audioOutput.stop()
+        micMonitor.setBluetoothAudioBridgeDevice(nil)
+        controller.isBluetoothConnected = false
+
+        if wasConnected {
+            log("BT DISCONNECTED: \(pairedDeviceName ?? "Insta360 Mic Air") (\(reason), audioPkts=\(rxAudioPackets), crcErr=\(crcErrors), plc=\(plcFrames))")
+            if !controller.isUSBDeviceConnected, controller.isDictating || controller.hasPendingAutoSend {
+                controller.resetDictationState(reason: "bluetooth device disconnected")
+            }
+        }
+        controller.onStateChanged?()
+    }
+}
+
+private let btManager = BluetoothMicAirManager()
 
 private final class ShortcutRecorderPanel: NSObject, NSWindowDelegate {
     private var panel: NSPanel?
@@ -3216,6 +4604,7 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
 
     func applicationWillTerminate(_ notification: Notification) {
         shortcutRecorder.dismiss()
+        btManager.stopForShutdownOrSleep(reason: "app terminating")
         distributedObservers.forEach { DistributedNotificationCenter.default().removeObserver($0) }
         distributedObservers.removeAll()
         workspaceObservers.forEach { NSWorkspace.shared.notificationCenter.removeObserver($0) }
@@ -3281,6 +4670,14 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
                 controller.resetDictationState(reason: "system sleep")
             }
             controller.cancelPendingMouseMultiTap(reason: "system sleep")
+            btManager.stopForShutdownOrSleep(reason: "system sleep")
+        }
+        let wakeObserver = wsCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { _ in
+            btManager.resumeAfterWake()
         }
         let screenSleepObserver = wsCenter.addObserver(
             forName: NSWorkspace.screensDidSleepNotification,
@@ -3314,15 +4711,16 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             controller.cancelPendingMouseMultiTap(reason: "frontmost app switched")
         }
         workspaceObservers.append(contentsOf: [
-            sleepObserver, screenSleepObserver, sessionResignObserver, sessionActiveObserver, appActivateObserver
+            sleepObserver, wakeObserver, screenSleepObserver, sessionResignObserver, sessionActiveObserver, appActivateObserver
         ])
 
-        log("STARTING MicAirHotkey v5 (paused: \(controller.isPaused), mic: \(PressSource.mic.mode().rawValue), mouse: \(PressSource.mouse.mode().rawValue), multi-tap: \(mouseMultiTapEnabled), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), custom: \(controller.customShortcut.displayString), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
+        log("STARTING MicAirHotkey v6 (paused: \(controller.isPaused), bt-direct: \(btManager.isEnabled), blackhole: \(btManager.isBlackHoleAvailable), mic: \(PressSource.mic.mode().rawValue), mouse: \(PressSource.mouse.mode().rawValue), multi-tap: \(mouseMultiTapEnabled), selection: \(controller.triggerSelection.rawValue), effective-trigger: \(controller.effectiveTrigger.rawValue), custom: \(controller.customShortcut.displayString), settle: \(controller.settleMs)ms, max-wait: \(controller.maxWaitMs)ms, timeout: \(controller.sessionTimeoutSec)s, log: \(logFilePath))")
         startAccessibilityMonitorIfNeeded()
         configureMouseTap()
         configureKeyboardTap()
         setupHIDManager()
         micMonitor.start()
+        btManager.start()
         updateStatusButton()
     }
 
@@ -3385,12 +4783,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
     private func rebuildMenu() {
         menu.removeAllItems()
 
-        let deviceText = controller.isDeviceConnected
-            ? "设备：\(controller.connectedDeviceName)（已连接）"
-            : "设备：未连接"
+        let deviceText: String
+        if controller.isUSBDeviceConnected {
+            deviceText = "设备：\(controller.usbDeviceName)（USB 已连接）"
+        } else if controller.isBluetoothConnected {
+            deviceText = "设备：\(btManager.connectedDisplayName)"
+        } else if btManager.isEnabled && btManager.isConnecting {
+            deviceText = "设备：正在连接 Insta360 Mic Air（蓝牙）..."
+        } else {
+            deviceText = "设备：未连接"
+        }
         let deviceItem = NSMenuItem(title: deviceText, action: nil, keyEquivalent: "")
         deviceItem.isEnabled = false
         menu.addItem(deviceItem)
+
+        if controller.isBluetoothConnected {
+            let bridgeText = btManager.isAudioBridgeRunning
+                ? "音频桥接：BlackHole 2ch（48 kHz LC3）"
+                : "⚠️ 未找到 BlackHole 2ch（仅侧键可用）"
+            let bridgeItem = NSMenuItem(title: bridgeText, action: nil, keyEquivalent: "")
+            bridgeItem.isEnabled = false
+            menu.addItem(bridgeItem)
+        }
 
         let stateText: String
         if controller.isPaused {
@@ -3415,10 +4829,46 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
             menu.addItem(permItem)
         }
 
-        if !controller.isPaused && !controller.isHIDSeized {
+        if !controller.isPaused && !controller.isHIDSeized && !controller.isBluetoothConnected {
             let hidPermItem = NSMenuItem(title: "⚠️ 开启输入监控权限（防止按键调大音量）...", action: #selector(openInputMonitoringSettings), keyEquivalent: "")
             hidPermItem.target = self
             menu.addItem(hidPermItem)
+        }
+
+        menu.addItem(NSMenuItem.separator())
+
+        let btDirectItem = NSMenuItem(title: "蓝牙直连模式（免接收器）", action: #selector(toggleBTDirectMode), keyEquivalent: "")
+        btDirectItem.target = self
+        btDirectItem.state = btManager.isEnabled ? .on : .off
+        menu.addItem(btDirectItem)
+
+        if btManager.isEnabled && !controller.isUSBDeviceConnected {
+            if controller.isBluetoothConnected {
+                let denoiseTitle = btManager.isDenoiseEnabled == true ? "降噪模式（绿灯）" : "降噪模式（蓝灯）"
+                let denoiseItem = NSMenuItem(title: denoiseTitle, action: #selector(toggleBTDenoise), keyEquivalent: "")
+                denoiseItem.target = self
+                denoiseItem.state = btManager.isDenoiseEnabled == true ? .on : .off
+                menu.addItem(denoiseItem)
+
+                let ledItem = NSMenuItem(title: "机身指示灯", action: #selector(toggleBTIndicatorLed), keyEquivalent: "")
+                ledItem.target = self
+                ledItem.state = btManager.isLedEnabled == false ? .off : .on
+                menu.addItem(ledItem)
+
+                let discItem = NSMenuItem(title: "断开蓝牙连接", action: #selector(disconnectBluetoothMic), keyEquivalent: "")
+                discItem.target = self
+                menu.addItem(discItem)
+            } else if btManager.hasPairedMicAir {
+                let connTitle = btManager.isConnecting ? "正在连接蓝牙..." : "立即连接 Insta360 Mic Air"
+                let connItem = NSMenuItem(title: connTitle, action: #selector(connectBluetoothMic), keyEquivalent: "")
+                connItem.target = self
+                connItem.isEnabled = !btManager.isConnecting
+                menu.addItem(connItem)
+            } else {
+                let hintItem = NSMenuItem(title: "请在系统蓝牙中先配对 Insta360 Mic Air", action: nil, keyEquivalent: "")
+                hintItem.isEnabled = false
+                menu.addItem(hintItem)
+            }
         }
 
         menu.addItem(NSMenuItem.separator())
@@ -3551,6 +5001,28 @@ private final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate
         let quitItem = NSMenuItem(title: "退出 MicAirHotkey", action: #selector(quitApp), keyEquivalent: "q")
         quitItem.target = self
         menu.addItem(quitItem)
+    }
+
+    @objc private func toggleBTDirectMode() {
+        btManager.isEnabled = !btManager.isEnabled
+    }
+
+    @objc private func connectBluetoothMic() {
+        btManager.connectManually()
+    }
+
+    @objc private func disconnectBluetoothMic() {
+        btManager.disconnectManually()
+    }
+
+    @objc private func toggleBTDenoise() {
+        let next = !(btManager.isDenoiseEnabled ?? false)
+        btManager.setDenoise(next)
+    }
+
+    @objc private func toggleBTIndicatorLed() {
+        let next = !(btManager.isLedEnabled ?? true)
+        btManager.setIndicatorLed(next)
     }
 
     @objc private func togglePause() {
@@ -3805,6 +5277,38 @@ private func runSelfTest() -> Bool {
     let lockB = SingleInstanceLock()
     check(lockA.acquire(directory: tempLockDir), "first SingleInstanceLock acquires")
     check(!lockB.acquire(directory: tempLockDir), "second SingleInstanceLock is rejected while first holds flock")
+
+    // Bluetooth Direct SPP framing, CRC-16/X-25, LC3 decoder, and lock-free audio ring buffer tests
+    check(crc16X25(Data("123456789".utf8)) == 0x906E, "CRC-16/X-25 matches standard vector 0x906E")
+    let hostGetFeature = makeMicAirHostPacket(cmd: 0xF3, payload: [0x02, 0x00])
+    check(hostGetFeature == [0xFE, 0xEF, 0xFD, 0xF3, 0xFF, 0xFF, 0x02, 0x00, 0x02, 0x00], "host GetAudioFeature packet matches X5 firmware")
+
+    var parser = MicAirSPPParser()
+    let rawBtn = Data([0xAA, 0xBB, 0xFC, 0xEF, 0xFD, 0x86, 0xFF, 0x00, 0x03, 0x00, 0x01, 0x00, 0x00])
+    let rawBat = Data([0xFC, 0xEF, 0xFD, 0xCE, 0xFF, 0x00, 0x08, 0x00, 0x02, 0x00, 0x63, 0x00, 0x00, 0x00, 0x00, 0x00])
+    var stream = Data()
+    stream.append(rawBtn)
+    stream.append(rawBat)
+    let part1 = parser.append(stream.subdata(in: 0..<7))
+    let part2 = parser.append(stream.subdata(in: 7..<stream.count))
+    check(part1.isEmpty && part2.count == 2, "SPP parser reassembles split chunks with leading noise")
+    check(part2.first?.cmd == 0x86 && part2.first?.raw[9] == 0 && part2.first?.raw[10] == 0, "SPP parser extracts 0x86 side button")
+    check(part2.last?.cmd == 0xCE && part2.last?.raw[10] == 99, "SPP parser extracts 0xCE battery")
+
+    let ring = mic_air_ring_create()!
+    defer { mic_air_ring_destroy(ring) }
+    let testIn: [Float] = (0..<1000).map { Float($0) * 0.001 }
+    var testOut = [Float](repeating: 0, count: 1000)
+    let written = testIn.withUnsafeBufferPointer { mic_air_ring_write(ring, $0.baseAddress, 1000) }
+    check(written == 1000 && mic_air_ring_available(ring) == 1000, "ring buffer writes 1000 samples")
+    let trimmed = mic_air_ring_trim_to(ring, 600, 400)
+    check(trimmed == 600 && mic_air_ring_available(ring) == 400, "ring buffer trims excess to target fill")
+    let readCount = testOut.withUnsafeMutableBufferPointer { mic_air_ring_read(ring, $0.baseAddress, 400) }
+    check(readCount == 400 && abs(testOut[0] - 0.6) < 0.0001 && abs(testOut[399] - 0.999) < 0.0001, "ring buffer reads trimmed tail accurately")
+
+    let lc3Test = MicAirLC3Decoder()
+    mic_air_ring_reset(ring)
+    check(lc3Test.isReady && lc3Test.decode(framePtr: nil, byteCount: 0, into: ring) && mic_air_ring_available(ring) == UInt32(micAirLC3FrameSamples), "LC3 48kHz/10ms decoder initializes and produces 480 samples")
 
     if failures.isEmpty {
         log("SELF-TEST: PASS (\(canPostSyntheticEvents() ? "event-post-access=granted" : "event-post-access=not-granted"))")

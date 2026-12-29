@@ -34,9 +34,11 @@ cat > "${PLIST_PATH}" << 'EOF'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>1.0.0</string>
+    <string>1.1.0</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>6</string>
+    <key>NSBluetoothAlwaysUsageDescription</key>
+    <string>MicAirHotkey 需要蓝牙权限以直连 Insta360 Mic Air 接收侧键事件与 48 kHz 高清音频流。</string>
     <key>LSUIElement</key>
     <true/>
     <key>LSMultipleInstancesProhibited</key>
@@ -45,7 +47,32 @@ cat > "${PLIST_PATH}" << 'EOF'
 </plist>
 EOF
 
-swiftc -O -target "${SWIFT_ARCH}-apple-macos${MACOSX_DEPLOYMENT_TARGET}" "${SCRIPT_DIR}/main.swift" -o "${BIN_PATH}"
+LC3_DIR="${SCRIPT_DIR}/Vendor/liblc3"
+BUILD_TMP="$(mktemp -d "${TMPDIR:-/tmp}/mic-air-lc3.XXXXXX")"
+cleanup_tmp() {
+    rm -f "${BUILD_TMP}"/*.o "${BUILD_TMP}/liblc3.a" 2>/dev/null || true
+    rmdir "${BUILD_TMP}" 2>/dev/null || true
+}
+trap cleanup_tmp EXIT
+
+LC3_OBJS=()
+for cfile in "${LC3_DIR}"/src/*.c "${LC3_DIR}/lc3_ring.c"; do
+    base="$(basename "${cfile}" .c)"
+    obj="${BUILD_TMP}/${base}.o"
+    clang -O2 -target "${SWIFT_ARCH}-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
+        -I "${LC3_DIR}/include" -I "${LC3_DIR}" \
+        -c "${cfile}" -o "${obj}"
+    LC3_OBJS+=("${obj}")
+done
+ar rcs "${BUILD_TMP}/liblc3.a" "${LC3_OBJS[@]}"
+
+swiftc -O -target "${SWIFT_ARCH}-apple-macos${MACOSX_DEPLOYMENT_TARGET}" \
+    -import-objc-header "${LC3_DIR}/lc3_bridge.h" \
+    -I "${LC3_DIR}/include" -I "${LC3_DIR}" \
+    "${SCRIPT_DIR}/main.swift" \
+    "${BUILD_TMP}/liblc3.a" \
+    -framework IOBluetooth \
+    -o "${BIN_PATH}"
 
 SIGN_ID="${CODESIGN_IDENTITY:-}"
 

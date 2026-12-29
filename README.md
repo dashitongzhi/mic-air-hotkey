@@ -6,14 +6,19 @@
 [![Swift](https://img.shields.io/badge/language-Swift-orange.svg)](#build--install)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](./LICENSE)
 
-**MicAirHotkey** 是一款极简、零外部依赖的 macOS 原生菜单栏工具（Swift 单文件实现）。它通过 `IOHIDManager` 独占拦截 **影石 Insta360 Mic Air RX** 侧边按键发出的 `Volume Increment` HID 信号（不影响 Mac 内置键盘及其他外接键盘的音量键），结合 **多输入法自动识别**、**CoreAudio 麦克风状态联动** 与 **Accessibility 实时上屏检测**，打造顺滑的「**说停即发**」语音输入体验。
+**MicAirHotkey** 是一款轻量、免外部运行时依赖的 macOS 原生菜单栏工具（Swift 单文件 + 静态内嵌 Apache-2.0 `liblc3`）。它同时支持 **蓝牙直连模式（无需插 Type-C 接收器！）** 与 **USB-C 接收器 HID 模式**，通过 `IOBluetooth` SPP 直连或 `IOHIDManager` 独占拦截 **影石 Insta360 Mic Air** 侧边单击信号（不影响 Mac 内置键盘及其他外接键盘的音量键），结合 **48 kHz LC3 实时音频桥接**、**多输入法自动识别**、**CoreAudio 麦克风状态联动** 与 **Accessibility 实时上屏检测**，打造顺滑的「**说停即发**」语音输入体验。
 
 ---
 
 ## 核心特性
 
-### 1. 麦克风侧键 + 鼠标侧键双入口，独立模式
-- **麦克风侧键**：仅独占拦截 Insta360 Mic Air RX（`VID: 0x10d6`, `PID: 0x4803`, `USB / Consumer Control 0x0C:0x01 / Volume Increment 0xE9`）侧边单击信号，基于硬件单调时钟 150ms 防抖。
+### 1. 蓝牙直连（免 USB-C 接收器）+ USB 接收器 + 鼠标侧键三入口
+- **蓝牙直连模式（默认开启，免接收器）**：
+  - 在 macOS 系统蓝牙配对 **Insta360 Mic Air**（蓝灯模式）后，MicAirHotkey 通过 `IOBluetooth` 自动连接 Classic BT SPP（RFCOMM Ch 11），发送明文握手序列点亮**蓝灯常亮**；
+  - 实时接收侧边**单击按键包**（`cmd=0x86`）触发语音听写与自动回车，实时同步**电量百分比**、`0xf3` 降噪/指示灯状态，并支持在菜单栏直接遥控**降噪模式（绿灯/蓝灯）**与**机身指示灯**；
+  - 内嵌 Google Apache-2.0 `liblc3` 实时解码 Mic Air 推送的 **48 kHz / 10 ms LC3 高清音频流**（带 CRC-16/X-25 校验、PLC 丢包补偿与无锁环形缓冲区），通过 CoreAudio Output IOProc 低延迟桥接到 **`BlackHole 2ch`**（独立于扬声器输出，不抢外放），并自动将 `BlackHole 2ch` 设为系统默认输入，断连或退出时自动恢复原麦克风；
+  - 插入 USB-C 接收器时自动礼让切回 USB 模式，拔出后自动恢复蓝牙直连。
+- **USB 接收器麦克风侧键**：插上 Insta360 Mic Air RX（`VID: 0x10d6`, `PID: 0x4803`, `USB / Consumer Control 0x0C:0x01 / Volume Increment 0xE9`）时独占拦截侧边单击信号，基于硬件单调时钟 150ms 防抖。
 - **鼠标侧键**（默认 4 号键，可在菜单栏切换 3 号键 / 4 号键 / 关闭）：无需插接收器也可触发语音输入；还可选配 **「启用多击手势」**（默认关闭以保持单击零延迟；开启后支持 **单击听写 / 双击发送 `Return` / 三击撤销 `⌘Z`**，并在连击被打断或超过 3 击时进入静默保护期，防止残余三击误触发发送）。
 - **独立模式切换**：两个按键可分别设置为 **「说停即发（自动回车）」** 或 **「仅开关语音（不自动回车）」**，且可交叉混用——是否自动回车由**结束录音的那一下**决定。
 
@@ -53,9 +58,9 @@
 
 ## 环境要求
 
-- macOS 13+（Apple Silicon / Intel 均可本机编译）
-- Xcode Command Line Tools（提供 `swiftc` 与 `codesign`）
-- （可选）Insta360 Mic Air RX 接收器（仅使用鼠标侧键时无需硬件）
+- macOS 13+（Apple Silicon / Intel 均可本机编译；蓝牙直连期间的跨进程录音状态检测需要 macOS 14.2+）
+- Xcode Command Line Tools（提供 `swiftc`、`clang`、`ar` 与 `codesign`）
+- （可选）使用**蓝牙直连 48 kHz 音频**时需安装免费开源的 [BlackHole 2ch](https://existential.audio/blackhole/)（`brew install --cask blackhole-2ch`）；使用 USB-C 接收器或仅用鼠标侧键时无需 BlackHole
 
 ---
 
@@ -98,8 +103,9 @@ open ~/Applications/MicAirHotkey.app
 
 打开后顶部菜单栏会出现麦克风图标。请在 **系统设置 → 隐私与安全性** 中授予以下两项权限（授权后自动生效，无需重启）：
 
-1. **输入监控（Input Monitoring）**：独占拦截 Insta360 Mic Air 侧边键，防止同时触发系统音量增大。
-2. **辅助功能（Accessibility）**：读取聚焦输入框字数变化，并注入语音触发键、`Cmd+V` 与 `Return`。
+1. **蓝牙（Bluetooth）**（仅蓝牙直连模式）：连接已配对的 Insta360 Mic Air 并收发 SPP 指令与 LC3 音频流。
+2. **输入监控（Input Monitoring）**（USB 接收器模式）：独占拦截 Insta360 Mic Air RX 侧边键，防止同时触发系统音量增大。
+3. **辅助功能（Accessibility）**：读取聚焦输入框字数变化，并注入语音触发键、`Cmd+V` 与 `Return`。
 
 普通用户快速上手步骤也可参考 [使用说明.md](./使用说明.md)。
 
@@ -154,11 +160,12 @@ launchctl kickstart -k gui/$(id -u)/com.kral.mic-air-hotkey
 
 ```text
 .
-├── main.swift                       # 核心源码（HID 拦截、多输入法/自定义快捷键、AX 监听、CoreAudio、菜单栏 UI）
-├── build.sh                         # 编译、签名并打包为 MicAirHotkey.app
+├── main.swift                       # 核心源码（USB HID、蓝牙直连 SPP + LC3→BlackHole 桥接、多输入法、AX、CoreAudio、菜单栏 UI）
+├── Vendor/liblc3/                   # 静态内嵌 Google Apache-2.0 liblc3 解码源码与无锁 SPSC 音频环形缓冲
+├── build.sh                         # 编译 liblc3 与 main.swift、签名并打包为 MicAirHotkey.app
 ├── Distribution/
 │   └── mic-air-hotkey.rb.in         # Homebrew 本地源码编译 Cask 模板（发布 Tag 后可填入版本与 SHA256 接入 Tap）
-├── LICENSE                          # MIT 开源协议
+├── LICENSE                          # MIT 开源协议（Vendor/liblc3 遵循 Apache-2.0）
 ├── README.md                        # 项目文档
 └── 使用说明.md                       # 面向终端用户的极简上手指南
 ```

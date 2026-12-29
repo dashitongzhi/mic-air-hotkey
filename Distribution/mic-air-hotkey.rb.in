@@ -31,8 +31,10 @@ cask "mic-air-hotkey" do
   ]
 
   caveats <<~EOS
-    Grant Accessibility and Input Monitoring permissions to MicAirHotkey in:
+    Grant Accessibility, Input Monitoring (for USB RX), and Bluetooth (for BT Direct) permissions to MicAirHotkey in:
       System Settings -> Privacy & Security
+    For Bluetooth Direct 48 kHz audio without the USB-C receiver, install BlackHole 2ch:
+      brew install --cask blackhole-2ch
     Permissions take effect automatically without restarting the app.
   EOS
 end

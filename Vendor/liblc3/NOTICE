@@ -1,0 +1,12 @@
+liblc3 (Low Complexity Communication Codec)
+Copyright 2022 Google LLC
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Upstream repository: https://github.com/google/liblc3
+Vendored into MicAirHotkey for real-time 48 kHz / 10 ms LC3 decoding of
+Insta360 Mic Air Bluetooth Classic SPP audio streams.
