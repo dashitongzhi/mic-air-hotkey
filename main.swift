@@ -1170,7 +1170,7 @@ private func sendReturnKey(synchronous: Bool = false, isStillValid: (() -> Bool)
 
 private final class HotkeyController {
     var settleMs: Int = 280
-    var maxWaitMs: Int = 4500
+    var maxWaitMs: Int = 8000
     var sessionTimeoutSec: Int = 180
     private let debounceMs: Int64 = 150
 
@@ -1915,6 +1915,20 @@ private final class HotkeyController {
 
             let stopFrontAppPID = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
             let stopSnapshot = readFocusedTextSnapshot()
+            let isQuickSendExistingText: Bool
+            if !wasStartedByKeyboard,
+               speechSec <= 2.5,
+               let startSnap = startSnapshot,
+               let stopSnap = stopSnapshot,
+               startSnap.isTextInputRole,
+               !startSnap.isEmptyTextInput,
+               stopSnap.isSameFocus(as: startSnap),
+               stopSnap == startSnap {
+                isQuickSendExistingText = true
+                log("EVENT: Quick double-press on existing text (speech=\(String(format: "%.1f", speechSec))s, ax=\(stopSnap.lengthDesc)) -> allowing auto-send")
+            } else {
+                isQuickSendExistingText = false
+            }
             log("EVENT: Stop dictation (source=\(sourceName), trigger=\(trigger.rawValue)\(originDesc)) -> sending tap (speech=\(String(format: "%.1f", speechSec))s, ax=\(stopSnapshot?.lengthDesc ?? "unavailable"))")
             sendModifierTap(trigger)
             startAutoSendWatcher(
@@ -1923,7 +1937,7 @@ private final class HotkeyController {
                 stopFrontAppPID: stopFrontAppPID,
                 stopSnapshot: stopSnapshot,
                 baselineSnapshot: startSnapshot,
-                treatExistingTextAsReady: false,
+                treatExistingTextAsReady: isQuickSendExistingText,
                 trigger: trigger,
                 startPasteboardChangeCount: stopPBCount
             )
@@ -2084,9 +2098,17 @@ private final class HotkeyController {
         let alreadyUpdatedBeforeStop = baselineMatchesStop
             && !initialStopSnap.isEmptyTextInput
             && (treatExistingTextAsReady || initialStopSnap != baselineSnapshot)
-        let axFallbackMs = alreadyUpdatedBeforeStop
-            ? min(maxWaitMs, 900)
-            : min(maxWaitMs, max(1800, Int(speechSec * 350.0) + 1200))
+        let preStopAddedChars = max(0, (initialStopSnap.textLength ?? 0) - (baselineSnapshot?.textLength ?? initialStopSnap.textLength ?? 0))
+        let axFallbackMs: Int
+        if alreadyUpdatedBeforeStop {
+            if speechSec >= 5.0 && preStopAddedChars <= 8 {
+                axFallbackMs = min(maxWaitMs, 900)
+            } else {
+                axFallbackMs = min(maxWaitMs, max(settleMs + 220, 500))
+            }
+        } else {
+            axFallbackMs = min(maxWaitMs, max(4500, Int(speechSec * 450.0) + 2500))
+        }
         let settleThresholdMs = settleMs
         let startSnapAtStart = baselineMatchesStop ? baselineSnapshot : nil
         var lastObservedSnapshot = initialStopSnap
@@ -2095,6 +2117,7 @@ private final class HotkeyController {
         var didApplyClipboardFallback = false
         var clipboardFallbackAtMs: Int = 0
         var focusUnavailableTicks = 0
+        var didLogTransientEmptyWait = false
         var activityGuard = UserActivityGuard(pointerStamp: initialPointerStamp)
 
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
@@ -2171,8 +2194,8 @@ private final class HotkeyController {
 
             if trigger == .doubaoFn,
                !didApplyClipboardFallback,
-               !sawPostStopChange,
-               !alreadyUpdatedBeforeStop,
+               (!sawPostStopChange || (lastObservedSnapshot.isEmptyTextInput && !initialStopSnap.isEmptyTextInput)),
+               !alreadyUpdatedBeforeStop || lastObservedSnapshot.isEmptyTextInput,
                elapsedSinceStopMs >= 350,
                initialStopSnap.isTextInputRole,
                let pastedText = readNewClipboardFallbackText(since: startPasteboardChangeCount) {
@@ -2199,7 +2222,14 @@ private final class HotkeyController {
             }
             if sawPostStopChange && settledMs >= effectiveSettleMs {
                 let snapshotAtSend = lastObservedSnapshot
-                guard !snapshotAtSend.isEmptyTextInput else {
+                if snapshotAtSend.isEmptyTextInput {
+                    if !initialStopSnap.isEmptyTextInput && elapsedSinceStopMs < fallbackDeadlineMs {
+                        if !didLogTransientEmptyWait {
+                            didLogTransientEmptyWait = true
+                            log("EVENT: Input transiently empty after stop (waiting up to \(fallbackDeadlineMs)ms for IME commit)")
+                        }
+                        return
+                    }
                     self.cancelPendingAutoSend(reason: "empty text after settle")
                     log("EVENT: Settled snapshot is empty -> skip auto-send")
                     return
@@ -3771,7 +3801,8 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
 
     private var activeDevice: IOBluetoothDevice?
     private var channel: IOBluetoothRFCOMMChannel?
-    private var reconnectTimer: DispatchSourceTimer?
+    private var connectNotification: IOBluetoothUserNotification?
+    private var reconnectWorkItem: DispatchWorkItem?
     private var watchdogTimer: DispatchSourceTimer?
     private var pendingRetryWorkItem: DispatchWorkItem?
     private var connectTimeoutWorkItem: DispatchWorkItem?
@@ -3779,10 +3810,17 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
 
     private var usbRXPresent: Bool = false
     private var userManuallyDisconnected: Bool = false
+    private var isSuspendedForSleepOrShutdown: Bool = false
     private var isOpeningBaseband: Bool = false
     private var isOpeningRFCOMM: Bool = false
+    private var isAwaitingFirstFrame: Bool = false
+    private var hasReceivedValidFrame: Bool = false
+    private var audioQueuePromotedGeneration: UInt64 = 0
     private var rfcommAttempt: Int = 0
+    private var connectionGeneration: UInt64 = 0
+    private var consecutiveEmptyTimeouts: Int = 0
     private var repliedCameraType: Bool = false
+    private var sentSppWakeup: Bool = false
     private var lastRxTime: Date = .distantPast
     private var lastAudioSeq: UInt16?
     private var suppressReconnectLogUntil: Date = .distantPast
@@ -3810,11 +3848,15 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             log("BT: Bluetooth Direct mode \(newValue ? "enabled" : "disabled")")
             if newValue {
                 userManuallyDisconnected = false
-                scheduleReconnectTimer()
+                consecutiveEmptyTimeouts = 0
+                registerConnectNotification()
+                scheduleNextReconnect(after: 6)
                 if !usbRXPresent {
                     attemptConnect(userInitiated: true)
                 }
             } else {
+                unregisterConnectNotification()
+                cancelReconnectTimer()
                 disconnect(reason: "disabled by user", manual: false)
             }
             controller.onStateChanged?()
@@ -3822,7 +3864,7 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
     }
 
     var isConnecting: Bool {
-        isOpeningBaseband || isOpeningRFCOMM
+        isOpeningBaseband || isOpeningRFCOMM || isAwaitingFirstFrame
     }
 
     var connectedDisplayName: String {
@@ -3874,28 +3916,34 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
     }
 
     func start() {
+        isSuspendedForSleepOrShutdown = false
         usbRXPresent = controller.isUSBDeviceConnected
         if let dev = findPairedMicAirDevice() {
             pairedDeviceName = dev.name ?? "Insta360 Mic Air"
         }
-        scheduleReconnectTimer()
+        registerConnectNotification()
+        scheduleNextReconnect(after: 6)
         if isEnabled && !usbRXPresent {
-            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1200)) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(300)) { [weak self] in
                 self?.attemptConnect(userInitiated: false)
             }
         }
     }
 
     func stopForShutdownOrSleep(reason: String) {
-        reconnectTimer?.cancel()
-        reconnectTimer = nil
+        isSuspendedForSleepOrShutdown = true
+        unregisterConnectNotification()
+        cancelReconnectTimer()
         disconnect(reason: reason, manual: false)
     }
 
     func resumeAfterWake() {
-        scheduleReconnectTimer()
+        isSuspendedForSleepOrShutdown = false
+        consecutiveEmptyTimeouts = 0
+        registerConnectNotification()
+        scheduleNextReconnect(after: 4)
         guard isEnabled && !usbRXPresent && !userManuallyDisconnected else { return }
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(800)) { [weak self] in
             self?.attemptConnect(userInitiated: false)
         }
     }
@@ -3904,13 +3952,15 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         let changed = usbRXPresent != connected
         usbRXPresent = connected
         if connected {
+            cancelReconnectTimer()
             if isConnected || isConnecting {
                 log("BT: USB RX connected -> yielding Bluetooth Direct link")
                 disconnect(reason: "USB RX connected", manual: false)
             }
         } else if changed && isEnabled && !userManuallyDisconnected {
             log("BT: USB RX disconnected -> resuming Bluetooth Direct auto-connect")
-            DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1)) { [weak self] in
+            consecutiveEmptyTimeouts = 0
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600)) { [weak self] in
                 self?.attemptConnect(userInitiated: false)
             }
         }
@@ -3930,6 +3980,7 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
 
     func connectManually() {
         userManuallyDisconnected = false
+        consecutiveEmptyTimeouts = 0
         guard isEnabled else {
             isEnabled = true
             return
@@ -3938,6 +3989,7 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             log("BT: Cannot connect Bluetooth Direct while USB RX is plugged in")
             return
         }
+        cancelReconnectTimer()
         attemptConnect(userInitiated: true)
     }
 
@@ -3965,20 +4017,68 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         controller.onStateChanged?()
     }
 
-    private func scheduleReconnectTimer() {
-        reconnectTimer?.cancel()
-        reconnectTimer = nil
-        guard isEnabled else { return }
-        let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
-        timer.schedule(deadline: .now() + .seconds(6), repeating: .seconds(6))
-        timer.setEventHandler { [weak self] in
+    private func registerConnectNotification() {
+        guard connectNotification == nil else { return }
+        connectNotification = IOBluetoothDevice.register(forConnectNotifications: self, selector: #selector(handleAnyDeviceConnected(_:device:)))
+    }
+
+    private func unregisterConnectNotification() {
+        connectNotification?.unregister()
+        connectNotification = nil
+    }
+
+    @objc private func handleAnyDeviceConnected(_ notification: IOBluetoothUserNotification, device: IOBluetoothDevice) {
+        let name = (device.name ?? "").lowercased()
+        guard name.contains("insta360 mic air") || name.contains("mic air") else { return }
+        DispatchQueue.main.async { [weak self] in
+            guard let self = self, self.isEnabled, !self.usbRXPresent,
+                  !self.userManuallyDisconnected, !self.isSuspendedForSleepOrShutdown else { return }
+            guard !self.isConnected, !self.isConnecting else { return }
+            log("BT: System connect notification for \(device.name ?? "Insta360 Mic Air") -> opening RFCOMM immediately")
+            self.consecutiveEmptyTimeouts = 0
+            self.cancelReconnectTimer()
+            self.activeDevice = device
+            self.pairedDeviceName = device.name ?? "Insta360 Mic Air"
+            self.rfcommAttempt = 0
+            self.connectionGeneration &+= 1
+            let gen = self.connectionGeneration
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80)) { [weak self] in
+                guard let self = self, self.connectionGeneration == gen,
+                      self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected,
+                      !self.isConnected, !self.isConnecting else { return }
+                self.openRFCOMM(on: device, generation: gen)
+            }
+        }
+    }
+
+    private func cancelReconnectTimer() {
+        reconnectWorkItem?.cancel()
+        reconnectWorkItem = nil
+    }
+
+    private func currentReconnectDelaySec() -> Double {
+        switch consecutiveEmptyTimeouts {
+        case 0: return 4.0
+        case 1: return 6.0
+        case 2: return 10.0
+        case 3: return 15.0
+        default: return 20.0
+        }
+    }
+
+    private func scheduleNextReconnect(after delaySec: Double? = nil) {
+        cancelReconnectTimer()
+        guard isEnabled, !usbRXPresent, !userManuallyDisconnected, !isSuspendedForSleepOrShutdown else { return }
+        let wait = delaySec ?? currentReconnectDelaySec()
+        let item = DispatchWorkItem { [weak self] in
             guard let self = self else { return }
+            self.reconnectWorkItem = nil
             guard self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected,
                   !self.isConnected, !self.isConnecting else { return }
             self.attemptConnect(userInitiated: false)
         }
-        reconnectTimer = timer
-        timer.resume()
+        reconnectWorkItem = item
+        DispatchQueue.main.asyncAfter(deadline: .now() + wait, execute: item)
     }
 
     private func findPairedMicAirDevice() -> IOBluetoothDevice? {
@@ -3993,11 +4093,13 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
 
     private func attemptConnect(userInitiated: Bool) {
         guard isEnabled, !usbRXPresent, !isConnected, !isConnecting else { return }
+        cancelReconnectTimer()
         guard let dev = findPairedMicAirDevice() else {
             if userInitiated {
                 log("BT: No paired Insta360 Mic Air found in macOS Bluetooth settings")
             }
             pairedDeviceName = nil
+            scheduleNextReconnect(after: 8)
             return
         }
 
@@ -4006,12 +4108,15 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         rfcommAttempt = 0
         pendingRetryWorkItem?.cancel()
         pendingRetryWorkItem = nil
+        connectionGeneration &+= 1
+        let gen = connectionGeneration
 
         if dev.isConnected() {
             if userInitiated || Date() >= suppressReconnectLogUntil {
                 log("BT: Paired \(pairedDeviceName ?? "Mic Air") baseband already connected -> opening RFCOMM Ch \(micAirRFCOMMChannelID)")
+                suppressReconnectLogUntil = Date().addingTimeInterval(30)
             }
-            openRFCOMM(on: dev)
+            openRFCOMM(on: dev, generation: gen)
             return
         }
 
@@ -4021,7 +4126,7 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             log("BT: Connecting baseband to \(pairedDeviceName ?? "Mic Air") (\(dev.addressString ?? "?"))...")
             suppressReconnectLogUntil = Date().addingTimeInterval(30)
         }
-        scheduleConnectTimeout(stage: "baseband")
+        scheduleConnectTimeout(stage: "baseband", generation: gen, timeoutSec: 6.5)
         let ret = dev.openConnection(self, withPageTimeout: 5000, authenticationRequired: false)
         if ret != kIOReturnSuccess {
             cancelConnectTimeout()
@@ -4030,26 +4135,37 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             if userInitiated {
                 log("BT: openConnection start failed (0x\(String(UInt32(bitPattern: ret), radix: 16)))")
             }
+            scheduleNextReconnect()
         }
     }
 
-    private func scheduleConnectTimeout(stage: String) {
+    private func scheduleConnectTimeout(stage: String, generation: UInt64, timeoutSec: Double = 6.5) {
         connectTimeoutWorkItem?.cancel()
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.connectionGeneration == generation else { return }
             self.connectTimeoutWorkItem = nil
-            guard !self.isConnected, self.isOpeningBaseband || self.isOpeningRFCOMM else { return }
-            log("BT: \(stage) connect attempt timed out -> resetting connecting state")
+            guard !self.isConnected, self.isOpeningBaseband || self.isOpeningRFCOMM || self.isAwaitingFirstFrame else { return }
+            if Date() >= self.suppressReconnectLogUntil {
+                log("BT: \(stage) connect attempt timed out -> resetting connecting state")
+                self.suppressReconnectLogUntil = Date().addingTimeInterval(30)
+            }
+            self.connectionGeneration &+= 1
             self.isOpeningBaseband = false
             self.isOpeningRFCOMM = false
-            if let ch = self.channel, !ch.isOpen() {
+            self.isAwaitingFirstFrame = false
+            self.cancelHandshakeWorkItems()
+            if let ch = self.channel {
                 ch.setDelegate(nil)
+                if ch.isOpen() {
+                    _ = ch.close()
+                }
                 self.channel = nil
             }
             controller.onStateChanged?()
+            self.scheduleNextReconnect()
         }
         connectTimeoutWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(8), execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + timeoutSec, execute: item)
     }
 
     private func cancelConnectTimeout() {
@@ -4059,8 +4175,9 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
 
     @objc(connectionComplete:status:)
     func connectionComplete(_ device: IOBluetoothDevice!, status: IOReturn) {
+        let gen = connectionGeneration
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.connectionGeneration == gen else { return }
             self.cancelConnectTimeout()
             self.isOpeningBaseband = false
             guard self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected else {
@@ -4069,19 +4186,20 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             }
             guard status == kIOReturnSuccess, let dev = device else {
                 controller.onStateChanged?()
+                self.scheduleNextReconnect()
                 return
             }
             log("BT: Baseband connected to \(dev.name ?? "Mic Air") -> opening RFCOMM Ch \(micAirRFCOMMChannelID)")
-            self.openRFCOMM(on: dev)
+            self.openRFCOMM(on: dev, generation: gen)
         }
     }
 
-    private func openRFCOMM(on device: IOBluetoothDevice) {
-        guard isEnabled, !usbRXPresent, !userManuallyDisconnected else { return }
+    private func openRFCOMM(on device: IOBluetoothDevice, generation: UInt64) {
+        guard connectionGeneration == generation, isEnabled, !usbRXPresent, !userManuallyDisconnected else { return }
         rfcommAttempt += 1
         isOpeningRFCOMM = true
         controller.onStateChanged?()
-        scheduleConnectTimeout(stage: "rfcomm")
+        scheduleConnectTimeout(stage: "rfcomm", generation: generation, timeoutSec: 6.5)
 
         var ch: IOBluetoothRFCOMMChannel?
         let ret = device.openRFCOMMChannelAsync(&ch, withChannelID: micAirRFCOMMChannelID, delegate: self)
@@ -4089,46 +4207,56 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             cancelConnectTimeout()
             isOpeningRFCOMM = false
             if rfcommAttempt < 2 {
-                scheduleRFCOMMRetry(on: device, status: ret)
+                scheduleRFCOMMRetry(on: device, status: ret, generation: generation)
             } else {
                 log("BT: openRFCOMMChannelAsync failed (0x\(String(UInt32(bitPattern: ret), radix: 16)))")
                 controller.onStateChanged?()
+                scheduleNextReconnect()
             }
             return
         }
         self.channel = ch
     }
 
-    private func scheduleRFCOMMRetry(on device: IOBluetoothDevice, status: IOReturn) {
+    private func scheduleRFCOMMRetry(on device: IOBluetoothDevice, status: IOReturn, generation: UInt64) {
         pendingRetryWorkItem?.cancel()
-        log("BT: RFCOMM Ch \(micAirRFCOMMChannelID) attempt \(rfcommAttempt) failed (0x\(String(UInt32(bitPattern: status), radix: 16))), retrying in 1s")
+        log("BT: RFCOMM Ch \(micAirRFCOMMChannelID) attempt \(rfcommAttempt) failed (0x\(String(UInt32(bitPattern: status), radix: 16))), retrying in 0.6s")
         let item = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected, !self.isConnected else { return }
-            self.openRFCOMM(on: device)
+            guard let self = self, self.connectionGeneration == generation,
+                  self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected, !self.isConnected else { return }
+            self.openRFCOMM(on: device, generation: generation)
         }
         pendingRetryWorkItem = item
-        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(1), execute: item)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(600), execute: item)
     }
 
     func rfcommChannelOpenComplete(_ rfcommChannel: IOBluetoothRFCOMMChannel!, status error: IOReturn) {
+        let gen = connectionGeneration
         DispatchQueue.main.async { [weak self] in
-            guard let self = self else { return }
+            guard let self = self, self.connectionGeneration == gen else {
+                rfcommChannel?.setDelegate(nil)
+                if rfcommChannel?.isOpen() == true { _ = rfcommChannel?.close() }
+                return
+            }
             self.cancelConnectTimeout()
             self.isOpeningRFCOMM = false
             guard error == kIOReturnSuccess, let ch = rfcommChannel, ch.isOpen() else {
                 self.channel = nil
                 if self.rfcommAttempt < 2, let dev = self.activeDevice, self.isEnabled, !self.usbRXPresent, !self.userManuallyDisconnected {
-                    self.scheduleRFCOMMRetry(on: dev, status: error)
+                    self.scheduleRFCOMMRetry(on: dev, status: error, generation: gen)
                 } else {
                     log("BT: RFCOMM Ch \(micAirRFCOMMChannelID) open failed (0x\(String(UInt32(bitPattern: error), radix: 16)))")
                     controller.onStateChanged?()
+                    self.scheduleNextReconnect()
                 }
                 return
             }
 
             self.channel = ch
-            self.isConnected = true
+            self.isAwaitingFirstFrame = true
+            self.hasReceivedValidFrame = false
             self.repliedCameraType = false
+            self.sentSppWakeup = false
             self.lastRxTime = Date()
             self.rxAudioPackets = 0
             self.crcErrors = 0
@@ -4137,42 +4265,55 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
                 self.sppParser.reset()
                 self.lc3Decoder.reset()
                 self.lastAudioSeq = nil
+                self.audioQueuePromotedGeneration = 0
             }
 
-            let bridgeStarted = self.audioOutput.start()
-            micMonitor.setBluetoothAudioBridgeDevice(bridgeStarted ? self.audioOutput.deviceID : nil)
-            controller.isBluetoothConnected = true
-            log("BT CONNECTED: \(self.pairedDeviceName ?? "Insta360 Mic Air") (RFCOMM Ch \(micAirRFCOMMChannelID), bridge=\(bridgeStarted ? (self.audioOutput.deviceName ?? "BlackHole 2ch") : "none"))")
-
-            self.startWatchdog()
-            self.scheduleHandshakeSequence()
+            // Do not switch system default input or announce connected until the first valid frame arrives.
+            self.startWatchdog(generation: gen)
+            self.scheduleHandshakeSequence(generation: gen)
+            controller.onStateChanged?()
         }
     }
 
-    private func scheduleHandshakeSequence() {
+    private func promoteLinkToConnected(generation: UInt64) {
+        guard connectionGeneration == generation, isAwaitingFirstFrame, !isConnected else { return }
+        guard let ch = channel, ch.isOpen() else { return }
+        isAwaitingFirstFrame = false
+        hasReceivedValidFrame = true
+        isConnected = true
+        consecutiveEmptyTimeouts = 0
+        suppressReconnectLogUntil = .distantPast
+
+        let bridgeStarted = audioOutput.start()
+        micMonitor.setBluetoothAudioBridgeDevice(bridgeStarted ? audioOutput.deviceID : nil)
+        controller.isBluetoothConnected = true
+        log("BT CONNECTED: \(pairedDeviceName ?? "Insta360 Mic Air") (RFCOMM Ch \(micAirRFCOMMChannelID), bridge=\(bridgeStarted ? (audioOutput.deviceName ?? "BlackHole 2ch") : "none"))")
+        controller.onStateChanged?()
+    }
+
+    private func scheduleHandshakeSequence(generation: UInt64) {
         cancelHandshakeWorkItems()
 
-        // Step 1 (+150ms): GetAudioFeature -> wakes Mic Air to report SN/FW/battery/denoise/LED & ask 0x57
+        // Step 1 (+80ms): GetAudioFeature -> wakes Mic Air to report SN/FW/battery/denoise/LED & ask 0x57
         let step1 = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isConnected else { return }
+            guard let self = self, self.connectionGeneration == generation, (self.isConnected || self.isAwaitingFirstFrame) else { return }
             let pkt = makeMicAirHostPacket(cmd: 0xF3, payload: [0x02, 0x00])
             self.sendHostPacket(label: "GetAudioFeature(0xf3 02 00)", bytes: pkt)
         }
-        // Step 2 (+900ms): SppWakeup -> binds camera SN suffix (6 ASCII bytes)
+        // Step 2 (+750ms fallback): SppWakeup if 0x57 reply path didn't already send it
         let step2 = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isConnected else { return }
-            let pkt = makeMicAirHostPacket(cmd: 0x07, payload: Array(micAirHostSNSuffix.utf8))
-            self.sendHostPacket(label: "SppWakeup(0x07)", bytes: pkt)
+            guard let self = self, self.connectionGeneration == generation, (self.isConnected || self.isAwaitingFirstFrame), !self.sentSppWakeup else { return }
+            self.sendSppWakeup()
         }
-        // Step 3 (+1500ms fallback): NotifyCameraType if Mic Air didn't explicitly query 0x57 first
+        // Step 3 (+1200ms fallback): NotifyCameraType if Mic Air didn't explicitly query 0x57 first
         let step3 = DispatchWorkItem { [weak self] in
-            guard let self = self, self.isConnected, !self.repliedCameraType else { return }
-            self.sendCameraTypeReply()
+            guard let self = self, self.connectionGeneration == generation, (self.isConnected || self.isAwaitingFirstFrame), !self.repliedCameraType else { return }
+            self.sendCameraTypeReply(generation: generation)
         }
         handshakeWorkItems = [step1, step2, step3]
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150), execute: step1)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(900), execute: step2)
-        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1500), execute: step3)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: step1)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(750), execute: step2)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(1200), execute: step3)
     }
 
     private func cancelHandshakeWorkItems() {
@@ -4180,10 +4321,24 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         handshakeWorkItems.removeAll()
     }
 
-    private func sendCameraTypeReply() {
+    private func sendSppWakeup() {
+        guard !sentSppWakeup else { return }
+        sentSppWakeup = true
+        let pkt = makeMicAirHostPacket(cmd: 0x07, payload: Array(micAirHostSNSuffix.utf8))
+        sendHostPacket(label: "SppWakeup(0x07)", bytes: pkt)
+    }
+
+    private func sendCameraTypeReply(generation: UInt64) {
+        guard connectionGeneration == generation else { return }
         repliedCameraType = true
         let pkt = makeMicAirHostPacket(cmd: 0x57, payload: Array(micAirHostCameraID.utf8))
         sendHostPacket(label: "NotifyCameraType(0x57)", bytes: pkt)
+        if !sentSppWakeup {
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(150)) { [weak self] in
+                guard let self = self, self.connectionGeneration == generation, (self.isConnected || self.isAwaitingFirstFrame), !self.sentSppWakeup else { return }
+                self.sendSppWakeup()
+            }
+        }
     }
 
     private func sendHostPacket(label: String, bytes: [UInt8]) {
@@ -4197,16 +4352,26 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         }
     }
 
-    private func startWatchdog() {
+    private func startWatchdog(generation: UInt64) {
         watchdogTimer?.cancel()
         let timer = DispatchSource.makeTimerSource(queue: DispatchQueue.main)
         timer.schedule(deadline: .now() + .seconds(2), repeating: .seconds(2))
         timer.setEventHandler { [weak self] in
-            guard let self = self, self.isConnected else { return }
+            guard let self = self, self.connectionGeneration == generation else { return }
+            guard self.isConnected || self.isAwaitingFirstFrame else { return }
             let silentSec = Date().timeIntervalSince(self.lastRxTime)
-            if silentSec > 5.0 {
-                log("BT WATCHDOG: No data for \(String(format: "%.1f", silentSec))s -> closing stale link")
-                self.disconnect(reason: "rx watchdog timeout", manual: false)
+            let threshold: Double = self.isAwaitingFirstFrame ? 4.5 : 5.0
+            if silentSec > threshold {
+                let wasAwaiting = self.isAwaitingFirstFrame
+                var resetBaseband = false
+                if wasAwaiting && !self.hasReceivedValidFrame {
+                    self.consecutiveEmptyTimeouts += 1
+                    resetBaseband = self.consecutiveEmptyTimeouts >= 2
+                    log("BT WATCHDOG: No valid frame for \(String(format: "%.1f", silentSec))s (emptyCount=\(self.consecutiveEmptyTimeouts)\(resetBaseband ? ", resetting baseband" : ""))")
+                } else {
+                    log("BT WATCHDOG: No data for \(String(format: "%.1f", silentSec))s -> closing stale link")
+                }
+                self.disconnect(reason: "rx watchdog timeout", manual: false, closeBaseband: resetBaseband)
             }
         }
         watchdogTimer = timer
@@ -4214,18 +4379,30 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
     }
 
     func rfcommChannelData(_ rfcommChannel: IOBluetoothRFCOMMChannel!, data dataPointer: UnsafeMutableRawPointer!, length dataLength: Int) {
-        guard dataLength > 0 else { return }
+        guard dataLength > 0, channel === rfcommChannel else { return }
+        let gen = connectionGeneration
         let chunk = Data(bytes: dataPointer, count: dataLength)
         lastRxTime = Date()
         audioQueue.async { [weak self] in
-            self?.processIncomingChunk(chunk)
+            self?.processIncomingChunk(chunk, generation: gen)
         }
     }
 
-    private func processIncomingChunk(_ chunk: Data) {
+    private func processIncomingChunk(_ chunk: Data, generation: UInt64) {
         let frames = sppParser.append(chunk)
         for frame in frames {
             guard frame.proto == 0xFD else { continue }
+            switch frame.cmd {
+            case 0xF1, 0x86, 0xCE, 0x84, 0x57, 0xF3:
+                if audioQueuePromotedGeneration != generation {
+                    audioQueuePromotedGeneration = generation
+                    DispatchQueue.main.async { [weak self] in
+                        self?.promoteLinkToConnected(generation: generation)
+                    }
+                }
+            default:
+                break
+            }
             switch frame.cmd {
             case 0xF1:
                 handleAudioPacket(frame.raw)
@@ -4237,8 +4414,8 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
                 handleDeviceInfoPacket(frame.raw)
             case 0x57:
                 DispatchQueue.main.async { [weak self] in
-                    guard let self = self, self.isConnected else { return }
-                    self.sendCameraTypeReply()
+                    guard let self = self, self.connectionGeneration == generation, (self.isConnected || self.isAwaitingFirstFrame) else { return }
+                    self.sendCameraTypeReply(generation: generation)
                 }
             case 0xF3:
                 handleFeaturePacket(frame.raw)
@@ -4371,10 +4548,13 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         }
     }
 
-    private func disconnect(reason: String, manual: Bool) {
+    private func disconnect(reason: String, manual: Bool, closeBaseband: Bool = false) {
         if manual {
             userManuallyDisconnected = true
+            consecutiveEmptyTimeouts = 0
+            cancelReconnectTimer()
         }
+        connectionGeneration &+= 1
         pendingRetryWorkItem?.cancel()
         pendingRetryWorkItem = nil
         cancelConnectTimeout()
@@ -4383,6 +4563,7 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
         watchdogTimer = nil
         isOpeningBaseband = false
         isOpeningRFCOMM = false
+        isAwaitingFirstFrame = false
 
         if let ch = channel {
             ch.setDelegate(nil)
@@ -4391,25 +4572,36 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             }
             channel = nil
         }
+        if closeBaseband, let dev = activeDevice, dev.isConnected() {
+            let ret = dev.closeConnection()
+            log("BT: Closed baseband connection for reset (ret=0x\(String(UInt32(bitPattern: ret), radix: 16)))")
+        }
         handleDisconnected(reason: reason)
     }
 
     private func handleDisconnected(reason: String) {
         let wasConnected = isConnected
+        connectionGeneration &+= 1
+        cancelConnectTimeout()
         cancelHandshakeWorkItems()
         watchdogTimer?.cancel()
         watchdogTimer = nil
+        isOpeningBaseband = false
         isOpeningRFCOMM = false
+        isAwaitingFirstFrame = false
+        hasReceivedValidFrame = false
         channel = nil
         isConnected = false
         batteryPercent = nil
         isDenoiseEnabled = nil
         isLedEnabled = nil
         repliedCameraType = false
+        sentSppWakeup = false
 
         audioQueue.sync {
             self.sppParser.reset()
             self.lastAudioSeq = nil
+            self.audioQueuePromotedGeneration = 0
         }
         audioOutput.stop()
         micMonitor.setBluetoothAudioBridgeDevice(nil)
@@ -4420,6 +4612,9 @@ private final class BluetoothMicAirManager: NSObject, IOBluetoothRFCOMMChannelDe
             if !controller.isUSBDeviceConnected, controller.isDictating || controller.hasPendingAutoSend {
                 controller.resetDictationState(reason: "bluetooth device disconnected")
             }
+        }
+        if !userManuallyDisconnected && isEnabled && !usbRXPresent {
+            scheduleNextReconnect()
         }
         controller.onStateChanged?()
     }
@@ -5328,7 +5523,7 @@ private func parseArgs() -> (
     selfTest: Bool
 ) {
     var settleMs = 280
-    var maxWaitMs = 4500
+    var maxWaitMs = 8000
     var timeoutSec = 180
     var testTrigger: VoiceTrigger?
     var testReturn = false
@@ -5352,7 +5547,7 @@ private func parseArgs() -> (
                 if parsed != maxWaitMs { log("WARN: --max-wait-ms capped at 120000ms") }
                 i += 1
             } else {
-                log("WARN: Invalid --max-wait-ms argument, using default 4500ms")
+                log("WARN: Invalid --max-wait-ms argument, using default 8000ms")
             }
         case "--timeout-sec":
             if i + 1 < args.count, let parsed = Int(args[i + 1]), parsed > 0 {
